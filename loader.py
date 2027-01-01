@@ -546,6 +546,17 @@ def connect_db(root: Path):
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
     conn.execute("PRAGMA busy_timeout=10000")
+
+    # Back up the existing database before adding the durable content-index
+    # checkpoint table or any other schema objects.
+    existing_tables = {
+        row["name"] for row in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )
+    }
+    if db_path.exists() and db_path.stat().st_size > 0 and "file_text_status" not in existing_tables:
+        backup_database(root, conn)
+
     conn.executescript(SCHEMA)
 
     additions = {
