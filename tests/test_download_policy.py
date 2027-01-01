@@ -28,6 +28,16 @@ class DownloadPolicyTests(unittest.TestCase):
             self.row("https://example.org/archive.zip", "archive.zip", "application/zip")
         ))
 
+    def test_unknown_binary_is_blocked(self):
+        self.assertFalse(loader.is_safe_document_candidate(
+            self.row("https://example.org/download", "download", "application/octet-stream")
+        ))
+
+    def test_pdf_served_as_octet_stream_is_allowed_by_extension(self):
+        self.assertTrue(loader.is_safe_document_candidate(
+            self.row("https://example.org/release.pdf", "release.pdf", "application/octet-stream")
+        ))
+
     def test_media_is_blocked(self):
         self.assertFalse(loader.is_safe_document_candidate(
             self.row("https://example.org/video.mp4", "video.mp4", "video/mp4")
@@ -55,6 +65,9 @@ class DownloadPolicyTests(unittest.TestCase):
                 db.execute("UPDATE candidates SET download_approved=1 WHERE url=?", ("https://example.org/test.pdf",))
                 db.commit()
                 self.assertEqual(len(loader.candidates_for_download(db)), 1)
+                db.execute("UPDATE sources SET auto_download=0 WHERE id=?", (source_id,))
+                db.commit()
+                self.assertEqual(loader.candidates_for_download(db), [])
             finally:
                 db.close()
 
