@@ -2604,7 +2604,7 @@ def download_one(root: Path, db, row):
 # DOWNLOAD QUEUE
 # ============================================================
 
-def download_all(root: Path, db):
+def download_all(root: Path, db, approval_confirmed=False):
     plan = plan_downloads(db, root)
     rows = plan["rows"]
 
@@ -2641,7 +2641,7 @@ def download_all(root: Path, db):
             "The final download size may be larger."
         )
 
-    if not ask_yes_no(
+    if not approval_confirmed and not ask_yes_no(
         "Start downloading the available archive?",
         False,
     ):
@@ -3345,7 +3345,7 @@ def run_discovery(root: Path, db):
 
     approved_rows = candidates_for_download(db)
     if approved_rows:
-        download_all(root, db)
+        download_all(root, db, approval_confirmed=True)
     else:
         print("\nNo approved, eligible documents are waiting for download.")
 
@@ -3481,7 +3481,7 @@ def review_recovery_candidates(root: Path, db):
         "Re-download changed/missing public documents from their recorded source URLs",
         "approved {} candidate records".format(len(candidate_ids)),
     )
-    download_all(root, db)
+    download_all(root, db, approval_confirmed=True)
 
 
 def archive_check_workflow(root: Path, db):
@@ -3494,6 +3494,19 @@ def archive_check_workflow(root: Path, db):
     quick = inventory(root, db, force_hash=False)
     print("\nIncremental reconciliation:")
     print(json.dumps(quick, ensure_ascii=False, indent=2))
+
+    if (
+        quick["errors"] == 0
+        and quick["hashed"] == quick["seen"]
+        and get_archive_state(db, "initial_inventory_done") != "1"
+    ):
+        set_archive_state(db, "initial_inventory_done", "1")
+        set_archive_state(db, "last_full_hash_at", utc_now())
+        record_assistant_activity(
+            db, "initial_inventory",
+            "Initialize the local archive index",
+            "completed from the Archive Check workflow",
+        )
 
     active_files = db.execute(
         "SELECT COUNT(*) FROM files WHERE verification_status!='MISSING'"
