@@ -60,9 +60,11 @@ from email.message import Message
 # ============================================================
 
 APP_NAME = "EPSTEIN ARCHIVE"
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
-DEFAULT_ARCHIVE = Path(os.environ.get("EPSTEIN_ARCHIVE_ROOT", str(Path.home() / "EPSTEIN_ARCHIVE"))).expanduser()
+SCRIPT_DIR = Path(__file__).resolve().parent
+ARCHIVE_ROOT = SCRIPT_DIR / "EPSTEIN"
+DEFAULT_ARCHIVE = ARCHIVE_ROOT
 
 DATABASE_NAME = "archive.sqlite"
 USER_AGENT = "EpsteinArchiveResearchTool/1.0"
@@ -160,464 +162,9 @@ DOCUMENT_EXTENSIONS = {
 # auto_download=False means that discovery is allowed,
 # but automatic downloading is disabled.
 
-SOURCES = [
-
-    # --------------------------------------------------------
-    # US DEPARTMENT OF JUSTICE
-    # --------------------------------------------------------
-
-    {
-        "name": "DOJ Epstein Library",
-        "url": "https://www.justice.gov/epstein",
-        "type": "official",
-        "trust": "primary",
-        "auto_download": True,
-    },
-    {
-        "name": "DOJ Epstein Disclosures",
-        "url": "https://www.justice.gov/epstein/doj-disclosures",
-        "type": "official",
-        "trust": "primary",
-        "auto_download": True,
-    },
-    {
-        "name": "DOJ OIG",
-        "url": "https://oig.justice.gov/reports",
-        "type": "government",
-        "trust": "institutional",
-        "auto_download": True,
-    },
-    {
-        "name": "DOJ OPR Epstein Report",
-        "url": "https://www.justice.gov/archives/opa/pr/statement-doj-office-professional-responsibility-report-jeffrey-epstein-2006-2008",
-        "type": "official",
-        "trust": "primary",
-        "auto_download": True,
-    },
-    {
-        "name": "DOJ OIP Documents",
-        "url": "https://www.justice.gov/oip/available-documents-oip",
-        "type": "official",
-        "trust": "primary",
-        "auto_download": True,
-    },
-
-    # --------------------------------------------------------
-    # FBI
-    # --------------------------------------------------------
-
-    {
-        "name": "FBI Vault Jeffrey Epstein",
-        "url": "https://vault.fbi.gov/jeffrey-epstein/",
-        "type": "official",
-        "trust": "primary",
-        "auto_download": True,
-    },
-    {
-        "name": "FBI Investigative Holdings Review",
-        "url": "https://vault.fbi.gov/records-regarding-the-review-of-the-investigative-holdings-related-to-jeffrey-epstein/records-regarding-the-review-of-the-investigative-holdings-related-to-jeffrey-epstein",
-        "type": "official",
-        "trust": "primary",
-        "auto_download": True,
-    },
-
-    # --------------------------------------------------------
-    # US CONGRESS
-    # --------------------------------------------------------
-
-    {
-        "name": "House Oversight DOJ Production",
-        "url": "https://oversight.house.gov/release/oversight-committee-releases-epstein-records-provided-by-the-department-of-justice/",
-        "type": "official",
-        "trust": "primary",
-        "auto_download": True,
-    },
-    {
-        "name": "House Oversight Estate Production",
-        "url": "https://oversight.house.gov/release/oversight-committee-releases-additional-epstein-estate-documents/",
-        "type": "official",
-        "trust": "primary",
-        "auto_download": True,
-    },
-    {
-        "name": "House DOJ Google Drive",
-        "url": "https://drive.google.com/drive/folders/1TrGxDGQLDLZu1vvvZDBAh-e7wN3y6Hoz?usp=sharing",
-        "type": "official",
-        "trust": "primary",
-        "auto_download": False,
-    },
-    {
-        "name": "House Estate Google Drive",
-        "url": "https://drive.google.com/drive/folders/1hTNH5woIRio578onLGElkTWofUSWRoH_?usp=sharing",
-        "type": "official",
-        "trust": "primary",
-        "auto_download": False,
-    },
-    {
-        "name": "House DOJ Dropbox",
-        "url": "https://www.dropbox.com/scl/fo/98fthv8otekjk28lcrnc5/AIn3egnE58MYe4Bn4fliVBw?dl=0&rlkey=m7p8e9omml96fgxl13kr2nuyt&st=0xvm0p08",
-        "type": "official",
-        "trust": "primary",
-        "auto_download": False,
-    },
-    {
-        "name": "House Estate Dropbox",
-        "url": "https://www.dropbox.com/scl/fo/9bq6uj0pnycpa4gxqiuzs/ABBA-BoYUAT7627MBeLiVYg?rlkey=3s6ggcjihou9nt8srsn2qt1n7&st=4aejaath&dl=0",
-        "type": "official",
-        "trust": "primary",
-        "auto_download": False,
-    },
-
-    # --------------------------------------------------------
-    # COURTS AND LEGAL RECORDS
-    # --------------------------------------------------------
-
-    {
-        "name": "PACER",
-        "url": "https://pacer.uscourts.gov/",
-        "type": "court",
-        "trust": "primary",
-        "auto_download": False,
-    },
-    {
-        "name": "CourtListener",
-        "url": "https://www.courtlistener.com/",
-        "type": "court",
-        "trust": "institutional",
-        "auto_download": True,
-    },
-    {
-        "name": "CourtListener RECAP",
-        "url": "https://www.courtlistener.com/recap/",
-        "type": "court",
-        "trust": "institutional",
-        "auto_download": True,
-    },
-    {
-        "name": "USVI Recorder of Deeds",
-        "url": "https://usvi.publicsearch.us/",
-        "type": "government",
-        "trust": "primary",
-        "auto_download": False,
-    },
-    {
-        "name": "Florida State Attorney 15th Judicial Circuit",
-        "url": "https://sa15.org/public-records/",
-        "type": "government",
-        "trust": "primary",
-        "auto_download": True,
-    },
-
-    # --------------------------------------------------------
-    # OTHER GOVERNMENT SOURCES
-    # --------------------------------------------------------
-
-    {
-        "name": "CBP Epstein FOIA Records",
-        "url": "https://www.cbp.gov/document/foia-record/jeffrey-epstein-records",
-        "type": "government",
-        "trust": "primary",
-        "auto_download": True,
-    },
-    {
-        "name": "GovInfo",
-        "url": "https://www.govinfo.gov/",
-        "type": "government",
-        "trust": "primary",
-        "auto_download": True,
-    },
-    {
-        "name": "Congress.gov",
-        "url": "https://www.congress.gov/",
-        "type": "government",
-        "trust": "primary",
-        "auto_download": True,
-    },
-    {
-        "name": "Senate Finance",
-        "url": "https://www.finance.senate.gov/",
-        "type": "government",
-        "trust": "primary",
-        "auto_download": True,
-    },
-    {
-        "name": "Wyden Epstein Report",
-        "url": "https://www.finance.senate.gov/ranking-members-news/wyden-releases-new-report-on-failure-of-wall-street-banks-to-blow-the-whistle-on-jeffrey-epsteins-sex-trafficking-and-money-laundering-schemes",
-        "type": "government",
-        "trust": "primary",
-        "auto_download": True,
-    },
-    {
-        "name": "National Archives",
-        "url": "https://www.archives.gov/",
-        "type": "government",
-        "trust": "primary",
-        "auto_download": True,
-    },
-    {
-        "name": "ICE FOIA",
-        "url": "https://www.ice.gov/foia",
-        "type": "government",
-        "trust": "primary",
-        "auto_download": True,
-    },
-    {
-        "name": "State Department FOIA",
-        "url": "https://foia.state.gov/",
-        "type": "government",
-        "trust": "primary",
-        "auto_download": True,
-    },
-    {
-        "name": "Treasury FOIA",
-        "url": "https://home.treasury.gov/footer/freedom-of-information-act",
-        "type": "government",
-        "trust": "primary",
-        "auto_download": True,
-    },
-
-    # --------------------------------------------------------
-    # FINANCIAL AND CORPORATE DATA
-    # --------------------------------------------------------
-
-    {
-        "name": "SEC EDGAR",
-        "url": "https://www.sec.gov/edgar/search/",
-        "type": "government",
-        "trust": "primary",
-        "auto_download": True,
-    },
-    {
-        "name": "FEC",
-        "url": "https://www.fec.gov/data/",
-        "type": "government",
-        "trust": "primary",
-        "auto_download": True,
-    },
-    {
-        "name": "ICIJ Offshore Leaks",
-        "url": "https://offshoreleaks.icij.org/",
-        "type": "archive",
-        "trust": "secondary",
-        "auto_download": True,
-    },
-    {
-        "name": "OpenCorporates",
-        "url": "https://opencorporates.com/",
-        "type": "archive",
-        "trust": "secondary",
-        "auto_download": True,
-    },
-    {
-        "name": "ProPublica Nonprofit Explorer",
-        "url": "https://projects.propublica.org/nonprofits/",
-        "type": "archive",
-        "trust": "secondary",
-        "auto_download": True,
-    },
-
-    # --------------------------------------------------------
-    # DOCUMENT ARCHIVES
-    # --------------------------------------------------------
-
-    {
-        "name": "DocumentCloud",
-        "url": "https://www.documentcloud.org/",
-        "type": "archive",
-        "trust": "secondary",
-        "auto_download": True,
-    },
-    {
-        "name": "MuckRock",
-        "url": "https://www.muckrock.com/",
-        "type": "archive",
-        "trust": "secondary",
-        "auto_download": True,
-    },
-    {
-        "name": "Internet Archive",
-        "url": "https://archive.org/",
-        "type": "archive",
-        "trust": "secondary",
-        "auto_download": True,
-    },
-    {
-        "name": "Google Pinpoint",
-        "url": "https://journaliststudio.google.com/pinpoint/search?collection=092314e384a58618",
-        "type": "archive",
-        "trust": "secondary",
-        "auto_download": False,
-    },
-
-    # --------------------------------------------------------
-    # SECONDARY RESEARCH PROJECTS
-    # --------------------------------------------------------
-
-    {
-        "name": "Epstein Files GitHub Index",
-        "url": "https://github.com/yung-megafone/Epstein-Files",
-        "type": "secondary",
-        "trust": "secondary",
-        "auto_download": True,
-    },
-    {
-        "name": "EpsteinScan",
-        "url": "https://www.epsteinscan.org/",
-        "type": "secondary",
-        "trust": "secondary",
-        "auto_download": True,
-    },
-    {
-        "name": "Epstein Exposed",
-        "url": "https://epsteinexposed.com/resources",
-        "type": "secondary",
-        "trust": "secondary",
-        "auto_download": True,
-    },
-    {
-        "name": "Epstein Project",
-        "url": "https://epsteinproject.org/",
-        "type": "secondary",
-        "trust": "secondary",
-        "auto_download": True,
-    },
-    {
-        "name": "Epstein Suite",
-        "url": "https://epsteinsuite.com/",
-        "type": "secondary",
-        "trust": "secondary",
-        "auto_download": True,
-    },
-    {
-        "name": "Epstein Graph",
-        "url": "https://epsteingraph.com/",
-        "type": "secondary",
-        "trust": "secondary",
-        "auto_download": True,
-    },
-    {
-        "name": "Epstein Observer",
-        "url": "https://epstein.observer/",
-        "type": "secondary",
-        "trust": "secondary",
-        "auto_download": True,
-    },
-    {
-        "name": "Track the Files",
-        "url": "https://trackthefiles.org/",
-        "type": "secondary",
-        "trust": "secondary",
-        "auto_download": True,
-    },
-    {
-        "name": "Epstein Unboxed",
-        "url": "https://www.epsteinunboxed.com/",
-        "type": "secondary",
-        "trust": "secondary",
-        "auto_download": True,
-    },
-    {
-        "name": "Search Epstein Files",
-        "url": "https://searchepsteinfiles.com/",
-        "type": "secondary",
-        "trust": "secondary",
-        "auto_download": True,
-    },
-    {
-        "name": "Epstein Filez",
-        "url": "https://epsteinfilez.com/",
-        "type": "secondary",
-        "trust": "secondary",
-        "auto_download": True,
-    },
-    {
-        "name": "Epstein Forums",
-        "url": "https://epsteinforums.org/",
-        "type": "community",
-        "trust": "community",
-        "auto_download": True,
-    },
-    {
-        "name": "JEEScholar",
-        "url": "https://jeescholar.com/",
-        "type": "secondary",
-        "trust": "secondary",
-        "auto_download": True,
-    },
-    {
-        "name": "Money Network",
-        "url": "https://tommycarstensen.com/epstein/money_network.html",
-        "type": "secondary",
-        "trust": "secondary",
-        "auto_download": True,
-    },
-
-    # --------------------------------------------------------
-    # JMAIL
-    # --------------------------------------------------------
-
-    {
-        "name": "Jmail About",
-        "url": "https://jmail.world/about",
-        "type": "secondary",
-        "trust": "secondary",
-        "auto_download": False,
-    },
-    {
-        "name": "Jmail Photos",
-        "url": "https://jmail.world/photos",
-        "type": "secondary",
-        "trust": "secondary",
-        "auto_download": False,
-    },
-    {
-        "name": "Jmail Videos",
-        "url": "https://jmail.world/jefftube",
-        "type": "secondary",
-        "trust": "secondary",
-        "auto_download": False,
-    },
-    {
-        "name": "Jmail Flights",
-        "url": "https://jmail.world/flights",
-        "type": "secondary",
-        "trust": "secondary",
-        "auto_download": False,
-    },
-    {
-        "name": "Jmail Taxonomy",
-        "url": "https://jmail.world/taxonomy",
-        "type": "secondary",
-        "trust": "secondary",
-        "auto_download": False,
-    },
-    {
-        "name": "Jmail Wiki",
-        "url": "https://jmail.world/wiki",
-        "type": "secondary",
-        "trust": "secondary",
-        "auto_download": False,
-    },
-
-    # --------------------------------------------------------
-    # COMMUNITY
-    # --------------------------------------------------------
-
-    {
-        "name": "Reddit Research Tools Megathread",
-        "url": "https://www.reddit.com/r/Epstein/comments/1rc3gaz/megathread_list_of_research_tools_and_websites/",
-        "type": "community",
-        "trust": "community",
-        "auto_download": False,
-    },
-    {
-        "name": "Reddit Research Tools Megathread Part 2",
-        "url": "https://www.reddit.com/r/Epstein/comments/1wwsfs8/megathread_list_of_research_tools_and_websites/",
-        "type": "community",
-        "trust": "community",
-        "auto_download": False,
-    },
-]
+# The complete reviewed 2027 registry is embedded so loader.py is standalone.
+SOURCE_REGISTRY_JSON = "[{\"name\":\"DOJ Epstein Library\",\"url\":\"https://www.justice.gov/epstein\",\"type\":\"official\",\"trust\":\"primary\",\"auto_download\":true,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Current DOJ EFTA public library index; page states last updated 2026-12-11.\"},{\"name\":\"DOJ Epstein Disclosures\",\"url\":\"https://www.justice.gov/epstein/doj-disclosures\",\"type\":\"official\",\"trust\":\"primary\",\"auto_download\":true,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Index for EFTA datasets 1-12, court records, FBI investigative holdings, FOIA and prior disclosures.\"},{\"name\":\"DOJ EFTA Data Set 01\",\"url\":\"https://www.justice.gov/epstein/doj-disclosures/data-set-1-files\",\"type\":\"official\",\"trust\":\"primary\",\"auto_download\":true,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Dataset index page; crawler should follow pagination and register PDF links as candidates.\"},{\"name\":\"DOJ EFTA Data Set 02\",\"url\":\"https://www.justice.gov/epstein/doj-disclosures/data-set-2-files\",\"type\":\"official\",\"trust\":\"primary\",\"auto_download\":true,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Dataset index page; crawler should follow pagination and register PDF links as candidates.\"},{\"name\":\"DOJ EFTA Data Set 03\",\"url\":\"https://www.justice.gov/epstein/doj-disclosures/data-set-3-files\",\"type\":\"official\",\"trust\":\"primary\",\"auto_download\":true,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Dataset index page; crawler should follow pagination and register PDF links as candidates.\"},{\"name\":\"DOJ EFTA Data Set 04\",\"url\":\"https://www.justice.gov/epstein/doj-disclosures/data-set-4-files\",\"type\":\"official\",\"trust\":\"primary\",\"auto_download\":true,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Dataset index page; crawler should follow pagination and register PDF links as candidates.\"},{\"name\":\"DOJ EFTA Data Set 05\",\"url\":\"https://www.justice.gov/epstein/doj-disclosures/data-set-5-files\",\"type\":\"official\",\"trust\":\"primary\",\"auto_download\":true,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Dataset index page; crawler should follow pagination and register PDF links as candidates.\"},{\"name\":\"DOJ EFTA Data Set 06\",\"url\":\"https://www.justice.gov/epstein/doj-disclosures/data-set-6-files\",\"type\":\"official\",\"trust\":\"primary\",\"auto_download\":true,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Dataset index page; crawler should follow pagination and register PDF links as candidates.\"},{\"name\":\"DOJ EFTA Data Set 07\",\"url\":\"https://www.justice.gov/epstein/doj-disclosures/data-set-7-files\",\"type\":\"official\",\"trust\":\"primary\",\"auto_download\":true,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Dataset index page; crawler should follow pagination and register PDF links as candidates.\"},{\"name\":\"DOJ EFTA Data Set 08\",\"url\":\"https://www.justice.gov/epstein/doj-disclosures/data-set-8-files\",\"type\":\"official\",\"trust\":\"primary\",\"auto_download\":true,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Dataset index page; crawler should follow pagination and register PDF links as candidates.\"},{\"name\":\"DOJ EFTA Data Set 09\",\"url\":\"https://www.justice.gov/epstein/doj-disclosures/data-set-9-files\",\"type\":\"official\",\"trust\":\"primary\",\"auto_download\":true,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Dataset index page; crawler should follow pagination and register PDF links as candidates.\"},{\"name\":\"DOJ EFTA Data Set 10\",\"url\":\"https://www.justice.gov/epstein/doj-disclosures/data-set-10-files\",\"type\":\"official\",\"trust\":\"primary\",\"auto_download\":true,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Dataset index page; crawler should follow pagination and register PDF links as candidates.\"},{\"name\":\"DOJ EFTA Data Set 11\",\"url\":\"https://www.justice.gov/epstein/doj-disclosures/data-set-11-files\",\"type\":\"official\",\"trust\":\"primary\",\"auto_download\":true,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Dataset index page; crawler should follow pagination and register PDF links as candidates.\"},{\"name\":\"DOJ EFTA Data Set 12\",\"url\":\"https://www.justice.gov/epstein/doj-disclosures/data-set-12-files\",\"type\":\"official\",\"trust\":\"primary\",\"auto_download\":true,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Dataset index page; crawler should follow pagination and register PDF links as candidates.\"},{\"name\":\"FBI Vault Jeffrey Epstein\",\"url\":\"https://vault.fbi.gov/jeffrey-epstein/\",\"type\":\"official\",\"trust\":\"primary\",\"auto_download\":true,\"reviewed_on\":\"2027-01-01\",\"notes\":\"FBI Vault collection lists Jeffrey Epstein Parts 01-22.\"},{\"name\":\"FBI Investigative Holdings Review\",\"url\":\"https://vault.fbi.gov/records-regarding-the-review-of-the-investigative-holdings-related-to-jeffrey-epstein/records-regarding-the-review-of-the-investigative-holdings-related-to-jeffrey-epstein\",\"type\":\"official\",\"trust\":\"primary\",\"auto_download\":true,\"reviewed_on\":\"2027-01-01\",\"notes\":\"FBI Vault index for investigative-holdings review; current crawl shows at least Part 17.\"},{\"name\":\"House Oversight Epstein Staff Report 2026-11-10\",\"url\":\"https://oversight.house.gov/release/house-oversight-committee-releases-report-on-the-federal-governments-mishandling-of-epstein-and-maxwell-criminal-investigations/\",\"type\":\"official\",\"trust\":\"primary\",\"auto_download\":true,\"reviewed_on\":\"2027-01-01\",\"notes\":\"House Oversight majority staff report, published 2026-11-10.\"},{\"name\":\"House Oversight Gates and Groff Transcripts 2026-06-23\",\"url\":\"https://oversight.house.gov/release/oversight-committee-releases-gates-and-groff-transcripts/\",\"type\":\"official\",\"trust\":\"primary\",\"auto_download\":true,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Committee release for transcripts of the June 2026 interviews.\"},{\"name\":\"House Oversight Additional Transcripts 2026-06-04\",\"url\":\"https://oversight.house.gov/release/oversight-committee-releases-additional-epstein-investigation-transcripts/\",\"type\":\"official\",\"trust\":\"primary\",\"auto_download\":true,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Committee release for additional interview transcripts.\"},{\"name\":\"House Oversight DOJ Production 2025\",\"url\":\"https://oversight.house.gov/release/oversight-committee-releases-epstein-records-provided-by-the-department-of-justice/\",\"type\":\"official\",\"trust\":\"primary\",\"auto_download\":true,\"reviewed_on\":\"2027-01-01\",\"notes\":\"House committee record release from DOJ; 2025 index.\"},{\"name\":\"House Oversight Estate Production 2025\",\"url\":\"https://oversight.house.gov/release/oversight-committee-releases-records-provided-by-the-epstein-estate-chairman-comer-provides-statement/\",\"type\":\"official\",\"trust\":\"primary\",\"auto_download\":true,\"reviewed_on\":\"2027-01-01\",\"notes\":\"House committee index for records produced by the estate; review file candidates individually.\"},{\"name\":\"DOJ OIP FOIA Library\",\"url\":\"https://www.justice.gov/oip/available-documents-oip\",\"type\":\"official\",\"trust\":\"primary\",\"auto_download\":false,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Broad FOIA release index. Discovery only until individual items are manually scoped.\"},{\"name\":\"DOJ EFTA Publication Press Release 2026-01-30\",\"url\":\"https://www.justice.gov/opa/pr/department-justice-publishes-35-million-responsive-pages-compliance-epstein-files\",\"type\":\"official\",\"trust\":\"primary\",\"auto_download\":false,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Context source: DOJ release states nearly 3.5m pages in aggregate and describes media content; index/metadata only.\"},{\"name\":\"DOJ OIG\",\"url\":\"https://oig.justice.gov/reports\",\"type\":\"government\",\"trust\":\"institutional\",\"auto_download\":false,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Broad site root; discovery-only until an Epstein-specific page is entered.\"},{\"name\":\"DOJ OIP Documents\",\"url\":\"https://www.justice.gov/oip/available-documents-oip\",\"type\":\"official\",\"trust\":\"primary\",\"auto_download\":false,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Broad FOIA index; do not auto-enable downloads.\"},{\"name\":\"PACER\",\"url\":\"https://pacer.uscourts.gov/\",\"type\":\"court\",\"trust\":\"primary\",\"auto_download\":false,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Authenticated court records service; no unattended downloads.\"},{\"name\":\"CourtListener\",\"url\":\"https://www.courtlistener.com/\",\"type\":\"court\",\"trust\":\"institutional\",\"auto_download\":false,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Broad docket index; discovery-only pending case-specific seed URLs.\"},{\"name\":\"CourtListener RECAP\",\"url\":\"https://www.courtlistener.com/recap/\",\"type\":\"court\",\"trust\":\"institutional\",\"auto_download\":false,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Broad docket mirror; discovery-only pending case-specific seed URLs.\"},{\"name\":\"USVI Recorder of Deeds\",\"url\":\"https://usvi.publicsearch.us/\",\"type\":\"government\",\"trust\":\"primary\",\"auto_download\":false,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Search portal; no unattended downloads.\"},{\"name\":\"Florida State Attorney 15th Judicial Circuit\",\"url\":\"https://sa15.org/public-records/\",\"type\":\"government\",\"trust\":\"primary\",\"auto_download\":false,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Broad public-records portal; discovery-only.\"},{\"name\":\"GovInfo\",\"url\":\"https://www.govinfo.gov/\",\"type\":\"government\",\"trust\":\"primary\",\"auto_download\":false,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Broad federal publication index; discovery-only pending a targeted search seed.\"},{\"name\":\"Congress.gov\",\"url\":\"https://www.congress.gov/\",\"type\":\"government\",\"trust\":\"primary\",\"auto_download\":false,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Broad legislative index; discovery-only pending a targeted bill/record seed.\"},{\"name\":\"National Archives\",\"url\":\"https://www.archives.gov/\",\"type\":\"government\",\"trust\":\"primary\",\"auto_download\":false,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Broad archive root; discovery-only pending a targeted catalog search.\"},{\"name\":\"ICE FOIA\",\"url\":\"https://www.ice.gov/foia\",\"type\":\"government\",\"trust\":\"primary\",\"auto_download\":false,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Broad FOIA root; discovery-only.\"},{\"name\":\"State Department FOIA\",\"url\":\"https://foia.state.gov/\",\"type\":\"government\",\"trust\":\"primary\",\"auto_download\":false,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Broad FOIA root; discovery-only.\"},{\"name\":\"Treasury FOIA\",\"url\":\"https://home.treasury.gov/footer/freedom-of-information-act\",\"type\":\"government\",\"trust\":\"primary\",\"auto_download\":false,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Broad FOIA root; discovery-only.\"},{\"name\":\"SEC EDGAR\",\"url\":\"https://www.sec.gov/edgar/search/\",\"type\":\"government\",\"trust\":\"primary\",\"auto_download\":false,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Broad financial filing search; discovery-only until a targeted entity/date query is recorded.\"},{\"name\":\"FEC\",\"url\":\"https://www.fec.gov/data/\",\"type\":\"government\",\"trust\":\"primary\",\"auto_download\":false,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Broad campaign-finance search; discovery-only until targeted.\"},{\"name\":\"ICIJ Offshore Leaks\",\"url\":\"https://offshoreleaks.icij.org/\",\"type\":\"archive\",\"trust\":\"secondary\",\"auto_download\":false,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Secondary data source; metadata only until relevance and terms are reviewed.\"},{\"name\":\"OpenCorporates\",\"url\":\"https://opencorporates.com/\",\"type\":\"archive\",\"trust\":\"secondary\",\"auto_download\":false,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Secondary corporate data source; discovery-only.\"},{\"name\":\"ProPublica Nonprofit Explorer\",\"url\":\"https://projects.propublica.org/nonprofits/\",\"type\":\"archive\",\"trust\":\"secondary\",\"auto_download\":false,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Secondary nonprofit index; discovery-only.\"},{\"name\":\"DocumentCloud\",\"url\":\"https://www.documentcloud.org/\",\"type\":\"archive\",\"trust\":\"secondary\",\"auto_download\":false,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Broad document hosting root; discovery-only.\"},{\"name\":\"MuckRock\",\"url\":\"https://www.muckrock.com/\",\"type\":\"archive\",\"trust\":\"secondary\",\"auto_download\":false,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Broad FOIA portal; discovery-only until a specific record is selected.\"},{\"name\":\"Internet Archive\",\"url\":\"https://archive.org/\",\"type\":\"archive\",\"trust\":\"secondary\",\"auto_download\":false,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Broad archive root; discovery-only. Observe item-specific rights and restrictions.\"},{\"name\":\"Epstein Files GitHub Index\",\"url\":\"https://github.com/yung-megafone/Epstein-Files\",\"type\":\"secondary\",\"trust\":\"secondary\",\"auto_download\":false,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Third-party index; use for references, not bulk mirroring.\"},{\"name\":\"EpsteinScan\",\"url\":\"https://www.epsteinscan.org/\",\"type\":\"secondary\",\"trust\":\"secondary\",\"auto_download\":false,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Third-party search/index; discovery-only.\"},{\"name\":\"Epstein Exposed\",\"url\":\"https://epsteinexposed.com/resources\",\"type\":\"secondary\",\"trust\":\"secondary\",\"auto_download\":false,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Third-party index; discovery-only.\"},{\"name\":\"Epstein Project\",\"url\":\"https://epsteinproject.org/\",\"type\":\"secondary\",\"trust\":\"secondary\",\"auto_download\":false,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Third-party project; discovery-only.\"},{\"name\":\"Epstein Suite\",\"url\":\"https://epsteinsuite.com/\",\"type\":\"secondary\",\"trust\":\"secondary\",\"auto_download\":false,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Third-party project; discovery-only.\"},{\"name\":\"Epstein Graph\",\"url\":\"https://epsteingraph.com/\",\"type\":\"secondary\",\"trust\":\"secondary\",\"auto_download\":false,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Third-party visualization; discovery-only.\"},{\"name\":\"Epstein Observer\",\"url\":\"https://epstein.observer/\",\"type\":\"secondary\",\"trust\":\"secondary\",\"auto_download\":false,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Third-party index; discovery-only.\"},{\"name\":\"Track the Files\",\"url\":\"https://trackthefiles.org/\",\"type\":\"secondary\",\"trust\":\"secondary\",\"auto_download\":false,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Third-party index; discovery-only.\"},{\"name\":\"Epstein Unboxed\",\"url\":\"https://www.epsteinunboxed.com/\",\"type\":\"secondary\",\"trust\":\"secondary\",\"auto_download\":false,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Third-party index; discovery-only.\"},{\"name\":\"Search Epstein Files\",\"url\":\"https://searchepsteinfiles.com/\",\"type\":\"secondary\",\"trust\":\"secondary\",\"auto_download\":false,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Third-party search; discovery-only.\"},{\"name\":\"Epstein Filez\",\"url\":\"https://epsteinfilez.com/\",\"type\":\"secondary\",\"trust\":\"secondary\",\"auto_download\":false,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Third-party archive; discovery-only.\"},{\"name\":\"Epstein Forums\",\"url\":\"https://epsteinforums.org/\",\"type\":\"community\",\"trust\":\"community\",\"auto_download\":false,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Community reference only; no automated content downloads.\"},{\"name\":\"JEEScholar\",\"url\":\"https://jeescholar.com/\",\"type\":\"secondary\",\"trust\":\"secondary\",\"auto_download\":false,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Secondary source; discovery-only.\"},{\"name\":\"Money Network\",\"url\":\"https://tommycarstensen.com/epstein/money_network.html\",\"type\":\"secondary\",\"trust\":\"secondary\",\"auto_download\":false,\"reviewed_on\":\"2027-01-01\",\"notes\":\"Independent research page; discovery-only.\"}]"
+SOURCES = json.loads(SOURCE_REGISTRY_JSON)
 
 
 # ============================================================
@@ -709,30 +256,106 @@ DIRECTORIES = [
     "99_STAGING/QUARANTINE",
 ]
 
+CONTROL_DIRECTORIES = {
+    "00_ADMIN", "06_DATABASE", "07_MANIFESTS", "08_MONITORING",
+    "09_LOGS", "99_STAGING",
+}
+
 
 def initialize_layout(root: Path):
+    created = []
+    root.mkdir(parents=True, exist_ok=True)
     for item in DIRECTORIES:
-        (root / item).mkdir(parents=True, exist_ok=True)
+        path = root / item
+        if not path.exists():
+            path.mkdir(parents=True, exist_ok=True)
+            created.append(item)
+        elif not path.is_dir():
+            raise RuntimeError("Expected directory but found a file: {}".format(path))
+    return created
+
+
+def _unescape_mount_field(value):
+    return value.replace("\\040", " ").replace("\\011", "\t").replace("\\134", "\\")
+
+
+def detect_volume(path: Path):
+    """Return mount/device/filesystem details for the partition containing path."""
+    path = path.resolve()
+    if sys.platform.startswith("linux"):
+        candidates = []
+        try:
+            lines = Path("/proc/self/mountinfo").read_text(encoding="utf-8").splitlines()
+        except OSError:
+            lines = []
+        for line in lines:
+            if " - " not in line:
+                continue
+            left, right = line.split(" - ", 1)
+            lf = left.split()
+            rf = right.split()
+            if len(lf) < 6 or len(rf) < 2:
+                continue
+            mountpoint = Path(_unescape_mount_field(lf[4])).resolve()
+            try:
+                if os.path.commonpath([str(path), str(mountpoint)]) != str(mountpoint):
+                    continue
+            except ValueError:
+                continue
+            candidates.append({
+                "mountpoint": mountpoint,
+                "device": _unescape_mount_field(rf[1]),
+                "filesystem": rf[0],
+                "options": set(lf[5].split(",")),
+                "mount_options": set(rf[2].split(",")) if len(rf) > 2 else set(),
+            })
+        if candidates:
+            return max(candidates, key=lambda x: len(str(x["mountpoint"])))
+    anchor = Path(path.anchor or "/").resolve()
+    return {
+        "mountpoint": anchor,
+        "device": str(anchor),
+        "filesystem": "unknown",
+        "options": set(),
+        "mount_options": set(),
+    }
 
 
 def choose_root():
-    print("Archive directory:")
-    print("Default:", DEFAULT_ARCHIVE)
+    volume = detect_volume(SCRIPT_DIR)
+    mountpoint = volume["mountpoint"]
+    print("\\nPARTITION")
+    print("Loader:      ", SCRIPT_DIR)
+    print("Mount point: ", mountpoint)
+    print("Device:      ", volume["device"])
+    print("Filesystem:  ", volume["filesystem"])
+    print("Archive:     ", ARCHIVE_ROOT)
 
-    raw = input("Path [ENTER = default]: ").strip()
+    if SCRIPT_DIR != mountpoint:
+        raise SystemExit(
+            "loader.py must be placed directly in the root of the mounted partition. "
+            "Detected partition root: {}".format(mountpoint)
+        )
+    if "ro" in volume["options"] or "ro" in volume["mount_options"]:
+        raise SystemExit("The archive partition is mounted read-only.")
+    if str(mountpoint) == "/" and not ask_yes_no(
+        "WARNING: loader.py is on the system root filesystem. Continue anyway?", False
+    ):
+        raise SystemExit("Stopped to protect the system filesystem.")
 
-    root = Path(raw).expanduser() if raw else DEFAULT_ARCHIVE
+    try:
+        probe = SCRIPT_DIR / ".epstein_write_test"
+        with probe.open("xb") as handle:
+            handle.write(b"EPSTEIN-ARCHIVE-WRITE-TEST")
+        probe.unlink()
+    except FileExistsError:
+        raise SystemExit("A write-test file already exists; inspect it manually.")
+    except OSError as exc:
+        raise SystemExit("Partition is not writable: {}".format(exc))
 
-    if not root.exists():
-        if ask_yes_no(f"Directory does not exist. Create {root}?", True):
-            root.mkdir(parents=True, exist_ok=True)
-        else:
-            raise SystemExit("Archive directory was not created.")
-
-    if not root.is_dir():
-        raise SystemExit("Selected path is not a directory.")
-
-    return root.resolve()
+    if ARCHIVE_ROOT.is_symlink():
+        raise SystemExit("EPSTEIN must be a real directory, not a symbolic link.")
+    return ARCHIVE_ROOT
 
 
 # ============================================================
@@ -869,35 +492,12 @@ def utc_now():
 # ============================================================
 
 def load_external_sources():
-    """Load the reviewed, versioned source registry beside loader.py."""
-    registry_path = Path(__file__).with_name("sources_2027.json")
-    if not registry_path.exists():
-        return []
-
-    try:
-        payload = json.loads(registry_path.read_text(encoding="utf-8"))
-    except Exception as exc:
-        raise RuntimeError(f"Cannot read {registry_path}: {exc}") from exc
-
-    sources = payload.get("sources", []) if isinstance(payload, dict) else None
-    if not isinstance(sources, list):
-        raise RuntimeError("sources_2027.json must contain a top-level 'sources' list")
-
-    validated = []
-    for source in sources:
-        required = ("name", "url", "type", "trust", "auto_download")
-        if not isinstance(source, dict) or any(key not in source for key in required):
-            raise RuntimeError(f"Invalid source registry entry: {source!r}")
-        parsed = urlparse(source["url"])
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            raise RuntimeError(f"Invalid source URL: {source['url']}")
-        validated.append(source)
-    return validated
+    """Return the reviewed source registry embedded in this one-file program."""
+    return list(SOURCES)
 
 
 def register_sources(db):
-    # External entries are applied after built-ins so reviewed overrides win.
-    for source in list(SOURCES) + load_external_sources():
+    for source in load_external_sources():
         db.execute(
             """
             INSERT INTO sources
