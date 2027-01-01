@@ -18,6 +18,25 @@ class DownloadPolicyTests(unittest.TestCase):
             self.row("https://example.org/release.pdf", "release.pdf")
         ))
 
+    def test_html_error_page_is_blocked_even_with_pdf_url(self):
+        self.assertFalse(loader.is_safe_document_candidate(
+            self.row("https://example.org/report.pdf", "report.pdf", "text/html")
+        ))
+
+    def test_payload_signature_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            valid_pdf = Path(tmp) / "valid.pdf"
+            valid_pdf.write_bytes(b"\\n%PDF-1.7\\nexample")
+            valid, reason = loader.validate_document_payload(valid_pdf)
+            self.assertTrue(valid)
+            self.assertEqual(reason, "pdf-signature")
+
+            fake_pdf = Path(tmp) / "fake.pdf"
+            fake_pdf.write_text("<html>Access denied</html>", encoding="utf-8")
+            valid, reason = loader.validate_document_payload(fake_pdf)
+            self.assertFalse(valid)
+            self.assertEqual(reason, "pdf-signature")
+
     def test_image_is_blocked_even_with_pdf_suffix(self):
         self.assertFalse(loader.is_safe_document_candidate(
             self.row("https://example.org/release.pdf", "release.pdf", "image/jpeg")
