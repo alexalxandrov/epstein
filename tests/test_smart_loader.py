@@ -62,6 +62,18 @@ class ArchiveInventoryTests(unittest.TestCase):
         paths = [row["path"] for row in self.db.execute("SELECT path FROM files")]
         self.assertEqual(paths, ["01_RAW_OFFICIAL/record.txt"])
 
+    def test_unique_path_never_overwrites_prior_download(self):
+        folder = self.root / "01_RAW_OFFICIAL"
+        first = loader.unique_path(folder, "document.pdf", "https://example.org/file")
+        first.write_bytes(b"first")
+        second = loader.unique_path(folder, "document.pdf", "https://example.org/file")
+        second.write_bytes(b"second")
+        third = loader.unique_path(folder, "document.pdf", "https://example.org/file")
+        self.assertNotEqual(first, second)
+        self.assertNotEqual(second, third)
+        self.assertEqual(first.read_bytes(), b"first")
+        self.assertEqual(second.read_bytes(), b"second")
+
     def test_download_plan_excludes_existing_verified_file(self):
         self.db.execute(
             """INSERT INTO sources(name,url,source_type,trust_level,auto_download)
