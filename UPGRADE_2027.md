@@ -34,6 +34,7 @@ The old environment variable for choosing an arbitrary archive path is no longer
 7. Allow SQLite migration to create a consistent pre-migration backup under `EPSTEIN/00_ADMIN/db_backups/`.
 8. Review the startup inventory. Existing files are not deleted. New/changed files are indexed and SHA-256 is recorded.
 9. Run synchronization only after reviewing the source plan and file approvals.
+10. For changed/missing or remotely updated files, use the recovery recommendation. It applies only to the selected candidate IDs and keeps prior local versions.
 
 The loader refuses to start if its own directory is not the root of the detected mounted partition, if the partition is read-only, or if the EPSTEIN directory is a symlink.
 
@@ -58,7 +59,7 @@ The previous granular operations are invoked contextually within these workflows
 
 ## Storage safeguards
 
-Default maximum file size: 8 GiB. Minimum free-space reserve: 20 GiB. The planner subtracts already-present documents and reports local changed-file conflicts. Existing originals are not silently overwritten or removed.
+Default maximum file size: 8 GiB. Minimum free-space reserve: 20 GiB. The planner subtracts already-present documents and reports local conflicts and remote size changes. Recovery requires explicit approval and is scoped to the selected documents. Existing originals are not silently overwritten or removed. Downloaded payloads are checked for expected document signatures before they enter permanent storage.
 
 Optional Linux utilities:
 - `smartmontools` — read-only SMART health information;
