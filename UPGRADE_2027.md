@@ -1,57 +1,68 @@
-# 1 TB archive disk and v1.1 upgrade
+# Upgrade to the single-file Smart Loader v1.2
 
-## Set the archive location
+## Target layout
 
-The loader reads `EPSTEIN_ARCHIVE_ROOT` as its default archive path. Use the actual mount point of the new drive; do not guess a device such as `/dev/sdb1`.
+The executable must be placed directly in the root of the mounted archive partition. It creates and manages data only inside the sibling `EPSTEIN/` folder:
 
-On Linux:
-
-```bash
-lsblk -f
-sudo mkdir -p /mnt/epstein-archive
+```text
+<partition-root>/
+├── loader.py
+└── EPSTEIN/
+    ├── 00_ADMIN/
+    ├── 01_RAW_OFFICIAL/
+    ├── 02_MEDIA_ARCHIVES/
+    ├── 03_SECONDARY_ARCHIVES/
+    ├── 04_COMMUNITY_RESEARCH/
+    ├── 05_DERIVED/
+    ├── 06_DATABASE/
+    ├── 07_MANIFESTS/
+    ├── 08_MONITORING/
+    ├── 09_LOGS/
+    └── 99_STAGING/
 ```
 
-Mount the partition by UUID using the filesystem type shown by `lsblk -f`. Example for an ext4 partition:
+The old environment variable for choosing an arbitrary archive path is no longer used. The loader derives the partition root from `Path(__file__).resolve().parent` and sets archive storage to `partition-root/EPSTEIN`.
 
-```bash
-sudo mount UUID=<YOUR-UUID> /mnt/epstein-archive
-sudo chown "$USER:$USER" /mnt/epstein-archive
-```
+## Safe move from the previous archive location
 
-After confirming the mount, configure a persistent mount in `/etc/fstab` with that UUID and the correct filesystem type. Keep the database, raw files and staging folder on the same mounted archive volume so that temporary-file renames remain atomic.
+1. Stop all loader processes.
+2. Make a separate backup of the old archive and SQLite database.
+3. Mount the new disk and identify its mount point and filesystem with `lsblk -f`.
+4. Copy the existing archive contents into the new partition's `EPSTEIN/` folder. Preserve directory structure, filenames, permissions and timestamps where possible. Do not merge into an unrelated existing folder without reviewing conflicts.
+5. Copy the new `loader.py` directly into the partition root, beside `EPSTEIN/`.
+6. Run `python3 loader.py`.
+7. Allow SQLite migration to create a consistent pre-migration backup under `EPSTEIN/00_ADMIN/db_backups/`.
+8. Review the startup inventory. Existing files are not deleted. New/changed files are indexed and SHA-256 is recorded.
+9. Run synchronization only after reviewing the source plan and file approvals.
 
-Set the path for the shell session:
+The loader refuses to start if its own directory is not the root of the detected mounted partition, if the partition is read-only, or if the EPSTEIN directory is a symlink.
 
-```bash
-export EPSTEIN_ARCHIVE_ROOT=/mnt/epstein-archive
-```
+## Startup assistant
 
-To persist it, put that export in `~/.profile` or the shell profile.
+At every start, safe preparation runs first: directory checks, SQLite integrity check, disk diagnostics and incremental inventory. Potentially expensive operations are recommended with an explanation:
+- first full inventory;
+- periodic deep SHA-256 verification;
+- source re-indexing;
+- full content extraction/OCR for search.
 
-## Safe capacity limits
+Accepted/declined decisions are recorded in SQLite. An unchanged declined recommendation is not repeated on every launch.
 
-Defaults in v1.1:
+## Menu
 
-- Maximum single file: 8 GiB (`EPSTEIN_MAX_FILE_BYTES`).
-- Minimum free-space reserve: 20 GiB (`EPSTEIN_MIN_FREE_SPACE_BYTES`).
-- Adjust only after confirming filesystem capacity and the expected source file sizes.
+1. Synchronization
+2. Archive check
+3. Search by files or content
+0. Exit
 
-For a 1 TB drive, the OS will usually show less than 1,000 GB of usable space. Keep free-space reserve for SQLite WAL, manifests, staging and future updates.
+The previous granular operations are invoked contextually within these workflows, rather than exposed as a long top-level menu.
 
-## Upgrade steps
+## Storage safeguards
 
-1. Stop any running v1.0 loader.
-2. Back up the current archive directory and especially `06_DATABASE/archive.sqlite`.
-3. Pull this branch or review the PR.
-4. Put `sources_2027.json` beside `loader.py`.
-5. Run the loader and choose the new mount point (or press Enter after setting `EPSTEIN_ARCHIVE_ROOT`).
-6. Run **Verify existing archive**. This inventories and SHA-256 verifies files; it does not delete them.
-7. Run **Discovery + preflight** to refresh source status and candidate links.
-8. Use **Review/approve document downloads**. Approval is source-by-source; the program lists eligible text/document files and estimated size before asking.
-9. Download only approved candidates.
+Default maximum file size: 8 GiB. Minimum free-space reserve: 20 GiB. The planner subtracts already-present documents and reports local changed-file conflicts. Existing originals are not silently overwritten or removed.
 
-## What v1.1 does not download
+Optional Linux utilities:
+- `smartmontools` — read-only SMART health information;
+- `poppler-utils` — PDF text extraction and page rendering;
+- `tesseract-ocr` plus language packs — local OCR.
 
-Payload downloads are limited to PDF, office/text, CSV, JSON and XML formats. Images, audio, video, compressed archives and unknown binary formats remain excluded. This is deliberate: the project is for public-record text/documents, not for bulk acquisition of sensitive intimate media. Suspected illegal material remains blocked for manual review.
-
-A source marked `auto_download=false` is discovery-only. To make a narrowly scoped source eligible, review its terms and change that source entry explicitly in `sources_2027.json`; then restart the loader and approve its documents from menu option 8.
+The core loader remains a single Python file and uses only the standard library.
