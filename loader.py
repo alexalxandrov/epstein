@@ -408,6 +408,10 @@ CREATE TABLE IF NOT EXISTS files (
     downloaded_at TEXT,
     verification_status TEXT,
     duplicate_group TEXT,
+    mtime_ns INTEGER,
+    inode INTEGER,
+    device INTEGER,
+    first_seen TEXT,
     FOREIGN KEY(candidate_id) REFERENCES candidates(id)
 );
 
@@ -429,40 +433,219 @@ CREATE TABLE IF NOT EXISTS crawl_pages (
     error TEXT
 );
 
+CREATE TABLE IF NOT EXISTS file_versions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_id INTEGER NOT NULL,
+    previous_sha256 TEXT,
+    previous_size INTEGER,
+    observed_at TEXT NOT NULL,
+    reason TEXT,
+    FOREIGN KEY(file_id) REFERENCES files(id)
+);
+
+CREATE TABLE IF NOT EXISTS archive_state (
+    state_key TEXT PRIMARY KEY,
+    state_value TEXT,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS assistant_decisions (
+    action_key TEXT PRIMARY KEY,
+    context_hash TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    decision_at TEXT NOT NULL,
+    rationale TEXT
+);
+
+CREATE TABLE IF NOT EXISTS assistant_activity (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    occurred_at TEXT NOT NULL,
+    action_key TEXT NOT NULL,
+    recommendation TEXT NOT NULL,
+    decision TEXT,
+    result TEXT
+);
+
+CREATE TABLE IF NOT EXISTS file_text (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    file_id INTEGER NOT NULL UNIQUE,
+    path TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    extraction_method TEXT NOT NULL,
+    extracted_at TEXT NOT NULL,
+    character_count INTEGER NOT NULL,
+    content TEXT NOT NULL,
+    FOREIGN KEY(file_id) REFERENCES files(id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_candidates_status
 ON candidates(status);
 
 CREATE INDEX IF NOT EXISTS idx_files_hash
 ON files(sha256);
 
+CREATE INDEX IF NOT EXISTS idx_files_path
+ON files(path);
+
+CREATE INDEX IF NOT EXISTS idx_file_versions_file
+ON file_versions(file_id);
+
+CREATE INDEX IF NOT EXISTS idx_assistant_activity_time
+ON assistant_activity(occurred_at);
+
+CREATE INDEX IF NOT EXISTS idx_file_text_sha
+ON file_text(sha256);
+
 CREATE INDEX IF NOT EXISTS idx_events_timestamp
 ON events(timestamp);
 """
 
 
+def backup_database(root: Path, db=None):
+    """Create a consistent SQLite backup without copying WAL files manually."""
+    backup_dir = root / "00_ADMIN" / "db_backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    destination = backup_dir / "archive_{}.sqlite".format(stamp)
+    own_connection = db is None
+    source = db or sqlite3.connect(root / "06_DATABASE" / DATABASE_NAME)
+    target = sqlite3.connect(destination)
+    try:
+        source.backup(target)
+        target.execute("PRAGMA integrity_check")
+        target.commit()
+    finally:
+        target.close()
+        if own_connection:
+            source.close()
+    return destination
+
+
 def connect_db(root: Path):
     db_path = root / "06_DATABASE" / DATABASE_NAME
+    db_path.parent.mkdir(parents=True, exist_ok=True)
 
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
-
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
-
+    conn.execute("PRAGMA busy_timeout=10000")
     conn.executescript(SCHEMA)
 
-    # Existing candidates are unapproved after migration and must be reviewed.
-    candidate_columns = {
-        row["name"] for row in conn.execute("PRAGMA table_info(candidates)")
+    additions = {
+        "candidates": {
+            "download_approved": "INTEGER NOT NULL DEFAULT 0",
+        },
+        "files": {
+            "mtime_ns": "INTEGER",
+            "inode": "INTEGER",
+            "device": "INTEGER",
+            "first_seen": "TEXT",
+        },
     }
-    if "download_approved" not in candidate_columns:
+    migration_needed = False
+    for table, columns in additions.items():
+        existing = {row["name"] for row in conn.execute("PRAGMA table_info({})".format(table))}
+        if any(column not in existing for column in columns):
+            migration_needed = True
+
+    if migration_needed and db_path.exists() and db_path.stat().st_size > 0:
+        backup_database(root, conn)
+
+    for table, columns in additions.items():
+        existing = {row["name"] for row in conn.execute("PRAGMA table_info({})".format(table))}
+        for column, declaration in columns.items():
+            if column not in existing:
+                conn.execute("ALTER TABLE {} ADD COLUMN {} {}".format(table, column, declaration))
+
+    # FTS5 is included in most Python SQLite builds. If unavailable, the
+    # program retains the plain-text table and falls back to LIKE search.
+    try:
         conn.execute(
-            "ALTER TABLE candidates ADD COLUMN download_approved INTEGER NOT NULL DEFAULT 0"
+            "CREATE VIRTUAL TABLE IF NOT EXISTS file_text_fts "
+            "USING fts5(path UNINDEXED, content, tokenize='unicode61')"
+        )
+        conn.execute("INSERT INTO archive_state(state_key,state_value,updated_at) "
+                     "VALUES('fts5_available','1',?) "
+                     "ON CONFLICT(state_key) DO UPDATE SET state_value='1',updated_at=excluded.updated_at",
+                     (utc_now(),))
+    except sqlite3.OperationalError:
+        conn.execute(
+            "INSERT INTO archive_state(state_key,state_value,updated_at) "
+            "VALUES('fts5_available','0',?) "
+            "ON CONFLICT(state_key) DO UPDATE SET state_value='0',updated_at=excluded.updated_at",
+            (utc_now(),)
         )
 
     conn.commit()
-
     return conn
+
+
+def get_archive_state(db, key, default=None):
+    row = db.execute(
+        "SELECT state_value FROM archive_state WHERE state_key=?", (key,)
+    ).fetchone()
+    return row["state_value"] if row else default
+
+
+def set_archive_state(db, key, value):
+    db.execute(
+        """INSERT INTO archive_state(state_key,state_value,updated_at)
+           VALUES(?,?,?)
+           ON CONFLICT(state_key) DO UPDATE SET
+             state_value=excluded.state_value, updated_at=excluded.updated_at""",
+        (key, str(value), utc_now()),
+    )
+    db.commit()
+
+
+def assistant_prompt(db, action_key, context, recommendation, question):
+    """Ask once per materially unchanged context; record approval or refusal."""
+    context_json = json.dumps(context, ensure_ascii=False, sort_keys=True)
+    context_hash = hashlib.sha256(context_json.encode("utf-8")).hexdigest()
+    previous = db.execute(
+        "SELECT context_hash, decision FROM assistant_decisions WHERE action_key=?",
+        (action_key,),
+    ).fetchone()
+
+    if previous and previous["context_hash"] == context_hash:
+        if previous["decision"] == "declined":
+            print("Ранее отклонено: {}".format(recommendation))
+            return False
+        if previous["decision"] == "approved":
+            return True
+
+    print("\\nРЕКОМЕНДАЦИЯ")
+    print(recommendation)
+    answer = ask_yes_no(question, False)
+    decision = "approved" if answer else "declined"
+
+    db.execute(
+        """INSERT INTO assistant_decisions(action_key,context_hash,decision,decision_at,rationale)
+           VALUES(?,?,?,?,?)
+           ON CONFLICT(action_key) DO UPDATE SET
+             context_hash=excluded.context_hash,
+             decision=excluded.decision,
+             decision_at=excluded.decision_at,
+             rationale=excluded.rationale""",
+        (action_key, context_hash, decision, utc_now(), recommendation),
+    )
+    db.execute(
+        """INSERT INTO assistant_activity(occurred_at,action_key,recommendation,decision,result)
+           VALUES(?,?,?,?,?)""",
+        (utc_now(), action_key, recommendation, decision, "approved" if answer else "declined"),
+    )
+    db.commit()
+    return answer
+
+
+def record_assistant_activity(db, action_key, recommendation, result):
+    db.execute(
+        """INSERT INTO assistant_activity(occurred_at,action_key,recommendation,decision,result)
+           VALUES(?,?,?,?,?)""",
+        (utc_now(), action_key, recommendation, "automatic", str(result)),
+    )
+    db.commit()
 
 
 def event(db, level, event_type, message, url=None):
