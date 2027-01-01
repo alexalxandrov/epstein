@@ -151,6 +151,64 @@ class ArchiveInventoryTests(unittest.TestCase):
         self.assertEqual(approved["repair_or_update"], 1)
         self.assertEqual(len(approved["rows"]), 1)
 
+    def test_remote_size_change_requires_recovery_approval(self):
+        self.db.execute(
+            """INSERT INTO sources(name,url,source_type,trust_level,auto_download)
+               VALUES(?,?,?,?,1)""",
+            ("Versioned Source", "https://example.org", "official", "primary"),
+        )
+        source_id = self.db.execute(
+            "SELECT id FROM sources WHERE name='Versioned Source'"
+        ).fetchone()[0]
+        path = self.root / "01_RAW_OFFICIAL" / "report.pdf"
+        path.write_bytes(b"%PDF-1.7 original")
+        self.db.execute(
+            """INSERT INTO candidates
+               (url,source_id,status,content_type,expected_size,filename,
+                download_enabled,download_approved,recovery_approved)
+               VALUES(?,?,?,?,?,?,1,1,0)""",
+            ("https://example.org/report.pdf", source_id, 200,
+             "application/pdf", 1000, "report.pdf"),
+        )
+        self.db.execute(
+            """INSERT INTO files
+               (url,path,filename,size,sha256,verification_status)
+               VALUES(?,?,?,?,?,'VERIFIED')""",
+            ("https://example.org/report.pdf",
+             "01_RAW_OFFICIAL/report.pdf", "report.pdf",
+             path.stat().st_size, loader.sha256_file(path)),
+        )
+        self.db.commit()
+
+        blocked = loader.plan_downloads(self.db, self.root)
+        self.assertEqual(blocked["conflicts"], 1)
+        self.assertEqual(blocked["rows"], [])
+
+        self.db.execute(
+            "UPDATE candidates SET recovery_approved=1 WHERE url=?",
+            ("https://example.org/report.pdf",),
+        )
+        self.db.commit()
+        approved = loader.plan_downloads(self.db, self.root)
+        self.assertEqual(approved["repair_or_update"], 1)
+        self.assertEqual(len(approved["rows"]), 1)
+
+    def test_deep_hash_keeps_superseded_state(self):
+        path = self.root / "01_RAW_OFFICIAL" / "old-version.txt"
+        path.write_text("old version", encoding="utf-8")
+        loader.inventory(self.root, self.db)
+        self.db.execute(
+            "UPDATE files SET verification_status='SUPERSEDED' WHERE path=?",
+            ("01_RAW_OFFICIAL/old-version.txt",),
+        )
+        self.db.commit()
+        loader.verify_inventory(self.root, self.db)
+        state = self.db.execute(
+            "SELECT verification_status FROM files WHERE path=?",
+            ("01_RAW_OFFICIAL/old-version.txt",),
+        ).fetchone()["verification_status"]
+        self.assertEqual(state, "SUPERSEDED")
+
     def test_full_text_index_and_search(self):
         path = self.root / "01_RAW_OFFICIAL" / "deposition.txt"
         path.write_text(
