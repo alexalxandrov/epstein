@@ -39,6 +39,14 @@ class ArchiveInventoryTests(unittest.TestCase):
         versions = self.db.execute("SELECT COUNT(*) FROM file_versions").fetchone()[0]
         self.assertEqual(versions, 1)
 
+        # A deep re-hash must not erase the fact that the file changed from
+        # the previously indexed version.
+        loader.verify_inventory(self.root, self.db)
+        state = self.db.execute(
+            "SELECT verification_status FROM files WHERE path='01_RAW_OFFICIAL/sample.txt'"
+        ).fetchone()["verification_status"]
+        self.assertEqual(state, "CHANGED")
+
         file_path.unlink()
         third = loader.inventory(self.root, self.db)
         self.assertEqual(third["missing"], 1)
@@ -88,6 +96,48 @@ class ArchiveInventoryTests(unittest.TestCase):
         self.assertEqual(plan["already_present"], 1)
         self.assertEqual(plan["rows"], [])
         self.assertEqual(plan["known_bytes"], 0)
+
+    def test_changed_file_is_not_reacquired_without_explicit_recovery_approval(self):
+        self.db.execute(
+            """INSERT INTO sources(name,url,source_type,trust_level,auto_download)
+               VALUES(?,?,?,?,1)""",
+            ("Recovery Source", "https://example.org", "official", "primary"),
+        )
+        source_id = self.db.execute(
+            "SELECT id FROM sources WHERE name='Recovery Source'"
+        ).fetchone()[0]
+        file_path = self.root / "01_RAW_OFFICIAL" / "changed.pdf"
+        file_path.write_bytes(b"changed local copy")
+        digest = loader.sha256_file(file_path)
+        self.db.execute(
+            """INSERT INTO candidates
+               (url,source_id,status,content_type,expected_size,filename,
+                download_enabled,download_approved,recovery_approved)
+               VALUES(?,?,?,?,?,?,1,1,0)""",
+            ("https://example.org/changed.pdf", source_id, 200,
+             "application/pdf", 1000, "changed.pdf"),
+        )
+        self.db.execute(
+            """INSERT INTO files
+               (url,path,filename,size,sha256,verification_status)
+               VALUES(?,?,?,?,?,'CHANGED')""",
+            ("https://example.org/changed.pdf", "01_RAW_OFFICIAL/changed.pdf",
+             "changed.pdf", file_path.stat().st_size, digest),
+        )
+        self.db.commit()
+
+        blocked = loader.plan_downloads(self.db, self.root)
+        self.assertEqual(blocked["conflicts"], 1)
+        self.assertEqual(blocked["rows"], [])
+
+        self.db.execute(
+            "UPDATE candidates SET recovery_approved=1 WHERE url=?",
+            ("https://example.org/changed.pdf",),
+        )
+        self.db.commit()
+        approved = loader.plan_downloads(self.db, self.root)
+        self.assertEqual(approved["repair_or_update"], 1)
+        self.assertEqual(len(approved["rows"]), 1)
 
     def test_full_text_index_and_search(self):
         path = self.root / "01_RAW_OFFICIAL" / "deposition.txt"
