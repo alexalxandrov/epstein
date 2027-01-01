@@ -1189,11 +1189,15 @@ def is_safe_document_candidate(row):
 
     if content_type.startswith(("image/", "audio/", "video/")):
         return False
-    if "zip" in content_type or "octet-stream" in content_type:
+    if "zip" in content_type:
         return False
 
+    # Some agencies serve legitimate PDFs/Office files as octet-stream.
+    # A known safe extension is sufficient; unknown binary payloads remain blocked.
     if ext:
         return ext in SAFE_DOCUMENT_EXTENSIONS
+    if "octet-stream" in content_type:
+        return False
     return content_type in SAFE_DOCUMENT_CONTENT_TYPES
 
 
@@ -1705,15 +1709,17 @@ def estimate_download(db):
         """
         SELECT
             COUNT(*) AS total,
-            SUM(expected_size) AS known_size,
-            SUM(CASE WHEN expected_size IS NULL THEN 1 ELSE 0 END)
+            SUM(c.expected_size) AS known_size,
+            SUM(CASE WHEN c.expected_size IS NULL THEN 1 ELSE 0 END)
                 AS unknown_size
-        FROM candidates
-        WHERE status >= 200
-          AND status < 400
-          AND download_enabled=1
-          AND download_approved=1
-          AND manual_review=0
+        FROM candidates c
+        JOIN sources s ON s.id=c.source_id
+        WHERE c.status >= 200
+          AND c.status < 400
+          AND c.download_enabled=1
+          AND c.download_approved=1
+          AND s.auto_download=1
+          AND c.manual_review=0
         """
     ).fetchone()
 
@@ -1733,7 +1739,8 @@ def candidates_for_download(db):
         """
         SELECT c.*, s.name AS source_name,
                s.source_type AS source_type,
-               s.trust_level AS trust_level
+               s.trust_level AS trust_level,
+               s.auto_download AS source_enabled
         FROM candidates c
         LEFT JOIN sources s ON s.id=c.source_id
         WHERE c.status >= 200
@@ -2099,6 +2106,10 @@ def download_one(root: Path, db, row):
 
     if not row["download_approved"]:
         log("info", f"Document has not been approved for download: {url}")
+        return False
+
+    if not row["source_enabled"]:
+        log("info", f"Source download has been disabled: {url}")
         return False
 
     if not is_safe_document_candidate(row):
@@ -2525,7 +2536,8 @@ def retry_failed_urls(root: Path, db):
         """
         SELECT c.*, s.name AS source_name,
                s.source_type AS source_type,
-               s.trust_level AS trust_level
+               s.trust_level AS trust_level,
+               s.auto_download AS source_enabled
         FROM candidates c
         LEFT JOIN sources s ON s.id=c.source_id
         WHERE
@@ -2592,7 +2604,7 @@ def retry_failed_urls(root: Path, db):
 
             time.sleep(RETRY_DELAY * attempt)
 
-        if success and row["download_enabled"] and row["download_approved"] and not row["manual_review"]:
+        if success and row["download_enabled"] and row["download_approved"] and row["source_enabled"] and not row["manual_review"]:
             refreshed = db.execute(
                 """
                 SELECT c.*, s.name AS source_name,
