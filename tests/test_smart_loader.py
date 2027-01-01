@@ -84,7 +84,7 @@ class ArchiveInventoryTests(unittest.TestCase):
         )
         self.db.commit()
 
-        plan = loader.plan_downloads(self.db)
+        plan = loader.plan_downloads(self.db, self.root)
         self.assertEqual(plan["already_present"], 1)
         self.assertEqual(plan["rows"], [])
         self.assertEqual(plan["known_bytes"], 0)
