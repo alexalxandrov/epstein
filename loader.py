@@ -1530,6 +1530,7 @@ def startup_assistant(root: Path, db):
         if preview["files"] == 0:
             result = inventory(root, db, force_hash=True)
             set_archive_state(db, "initial_inventory_done", "1")
+            set_archive_state(db, "last_full_hash_at", utc_now())
             record_assistant_activity(
                 db, "initial_inventory",
                 "Initialize the local archive index",
@@ -1735,9 +1736,12 @@ def plan_downloads(db, root=ARCHIVE_ROOT):
                 if candidate["expected_size"] is None or existing["size"] == candidate["expected_size"]:
                     already_present += 1
                     continue
-                # Remote size differs from the indexed local copy. Preserve the old
-                # file and treat the new download as a separate version candidate.
-                repair_rows.append(candidate)
+                # A remote size difference is a possible new version. Require an
+                # explicit recovery approval before downloading it as a separate copy.
+                if candidate["recovery_approved"]:
+                    repair_rows.append(candidate)
+                else:
+                    conflicts += 1
             else:
                 if candidate["recovery_approved"]:
                     repair_rows.append(candidate)
@@ -3330,6 +3334,7 @@ def review_recovery_candidates(root: Path, db):
              AND c.status>=200 AND c.status<400
              AND c.manual_review=0
              AND c.excluded_reason IS NULL
+             AND s.auto_download=1
            ORDER BY f.path"""
     ).fetchall()
 
