@@ -2142,21 +2142,70 @@ def source_folder(row):
 
 
 def unique_path(directory: Path, filename: str, url: str):
+    """Choose a path without overwriting an existing file or prior version."""
     directory.mkdir(parents=True, exist_ok=True)
-
     candidate = directory / safe_filename(filename)
-
     if not candidate.exists():
         return candidate
 
-    suffix = hashlib.sha256(
-        url.encode("utf-8")
-    ).hexdigest()[:10]
+    suffix = hashlib.sha256(url.encode("utf-8")).hexdigest()[:10]
+    stem, ext = candidate.stem, candidate.suffix
+    candidate = directory / "{}_{}{}".format(stem, suffix, ext)
+    if not candidate.exists():
+        return candidate
 
-    stem = candidate.stem
-    ext = candidate.suffix
+    sequence = 2
+    while True:
+        versioned = directory / "{}_{}_v{}{}".format(stem, suffix, sequence, ext)
+        if not versioned.exists():
+            return versioned
+        sequence += 1
 
-    return directory / f"{stem}_{suffix}{ext}"
+
+def validate_document_payload(path: Path):
+    """Validate the file signature before it enters the permanent archive."""
+    suffix = path.suffix.lower()
+    try:
+        with path.open("rb") as handle:
+            head = handle.read(65536)
+    except OSError:
+        return False, "cannot-read-payload"
+
+    if not head:
+        return False, "empty-payload"
+
+    if suffix == ".pdf":
+        return (head.startswith(b"%PDF-"), "pdf-signature")
+    if suffix in (".docx", ".xlsx", ".pptx", ".odt", ".ods"):
+        return (zipfile.is_zipfile(path), "office-zip-signature")
+    if suffix in (".doc", ".xls", ".ppt"):
+        return (head.startswith(bytes.fromhex("D0CF11E0A1B11AE1")), "ole-signature")
+    if suffix == ".rtf":
+        return (head.lstrip().lower().startswith(b"{\\rtf"), "rtf-signature")
+
+    if b"\x00" in head:
+        return False, "binary-content-in-text-file"
+    lowered = head.lstrip().lower()
+    if lowered.startswith((b"<!doctype html", b"<html", b"<head", b"<body")):
+        return False, "html-error-page"
+
+    if suffix == ".json":
+        return (lowered.startswith((b"{", b"[")), "json-prefix")
+    if suffix == ".xml":
+        return (lowered.startswith(b"<"), "xml-prefix")
+    if suffix in (".txt", ".csv"):
+        try:
+            head.decode("utf-8")
+        except UnicodeDecodeError:
+            # Common legacy US federal text exports may use Windows-1252.
+            try:
+                head.decode("cp1252")
+            except UnicodeDecodeError:
+                return False, "invalid-text-encoding"
+        return True, "text-payload"
+
+    # Unknown extension should never reach here, but fail closed.
+    return False, "unsupported-signature"
 
 
 def filename_from_headers(headers, url):
@@ -2371,6 +2420,20 @@ def download_one(root: Path, db, row):
 
         if actual_size <= 0:
             raise IOError("Downloaded file is empty")
+
+        valid_payload, payload_reason = validate_document_payload(part)
+        if not valid_payload:
+            quarantine = root / "99_STAGING" / "QUARANTINE"
+            quarantine.mkdir(parents=True, exist_ok=True)
+            rejected = quarantine / "{}_{}.rejected".format(
+                safe_filename(part.stem), datetime.now().strftime("%Y%m%d_%H%M%S")
+            )
+            part.replace(rejected)
+            event(
+                db, "WARN", "DOWNLOAD_QUARANTINED",
+                "Rejected payload signature: {}".format(payload_reason), url
+            )
+            raise IOError("Payload failed document signature check: {}".format(payload_reason))
 
         digest = sha256_file(part)
 
@@ -3270,7 +3333,10 @@ def run_discovery(root: Path, db):
     print("\n[PHASE 3] CANDIDATE PREFLIGHT")
     probe_candidates(db)
 
-    print("\n[PHASE 4] REVIEW DOCUMENT APPROVALS")
+    print("\n[PHASE 4] REVIEW SOURCE-BASED RECOVERY")
+    review_recovery_candidates(root, db)
+
+    print("\n[PHASE 5] REVIEW DOCUMENT APPROVALS")
     review_download_approvals(db)
 
     print("\n[PHASE 5] SIZE ESTIMATION")
