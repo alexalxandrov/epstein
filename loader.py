@@ -2508,7 +2508,7 @@ def download_one(root: Path, db, row):
         db.execute(
             """UPDATE files SET verification_status='SUPERSEDED'
                WHERE url=? AND path<>?
-                 AND verification_status IN ('CHANGED','MISSING')""",
+                 AND verification_status IN ('CHANGED','MISSING','VERIFIED')""",
             (url, relative),
         )
         db.execute(
@@ -3407,13 +3407,23 @@ def monitor_mode(root: Path, db):
 def review_recovery_candidates(root: Path, db):
     """Offer a source-based re-download for changed/missing linked archive files."""
     rows = db.execute(
-        """SELECT f.id AS file_id,f.path,f.sha256,f.size,f.verification_status,
+        """SELECT f.id AS file_id,f.path,f.sha256,f.size,
+                  CASE
+                    WHEN f.verification_status IN ('CHANGED','MISSING')
+                      THEN f.verification_status
+                    WHEN c.expected_size IS NOT NULL AND f.size<>c.expected_size
+                      THEN 'REMOTE_CHANGED'
+                    ELSE f.verification_status
+                  END AS verification_status,
                   f.url,c.id AS candidate_id,c.filename AS candidate_filename,
                   c.expected_size,c.status AS source_status,s.name AS source_name
            FROM files f
            JOIN candidates c ON c.url=f.url
            LEFT JOIN sources s ON s.id=c.source_id
-           WHERE f.verification_status IN ('CHANGED','MISSING')
+           WHERE (
+                    f.verification_status IN ('CHANGED','MISSING')
+                    OR (c.expected_size IS NOT NULL AND f.size<>c.expected_size)
+                 )
              AND f.url IS NOT NULL
              AND c.status>=200 AND c.status<400
              AND c.manual_review=0
