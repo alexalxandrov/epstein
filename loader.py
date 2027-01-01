@@ -2984,7 +2984,7 @@ def extract_text_for_search(path: Path, allow_ocr=False):
                 if result.returncode == 0 and len(text) >= 20:
                     return text, "pdftotext"
             if allow_ocr:
-                text = _ocr_pdf(path, max_pages=50)
+                text = _ocr_pdf(path, max_pages=5)
                 if text:
                     return text, "tesseract-ocr"
                 return None, "ocr-no-text"
