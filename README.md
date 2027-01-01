@@ -54,7 +54,8 @@ At first run, enter the archive mount point if it is not already configured in `
 4. Select **Verify existing archive** to inventory files and compare SHA-256 checksums.
 5. Select **Discovery + preflight** to refresh source availability and discover new document links.
 6. Open **Review/approve document downloads** (menu option 8). The loader groups eligible document links by source and shows known size before asking for approval.
-7. Start downloads only after reviewing the source and estimated storage use.
+7. Approve only the listed candidate IDs for individual files, or explicitly approve all eligible documents from the chosen source.
+8. Start downloads only after reviewing the source, file names, URLs and estimated storage use.
 
 The migration adds `download_approved=0` to pre-existing candidates. Existing downloaded files are preserved. Existing pending URLs are not automatically re-downloaded.
 
@@ -72,6 +73,7 @@ These limits can be overridden through environment variables after assessing the
 Edit `sources_2027.json` to review names, URLs, trust levels and download eligibility. Each source entry includes a note and review date.
 
 - `auto_download=true`: the source may appear in the explicit approval screen.
+- Approval can be granted to selected candidate IDs one by one, or to all eligible documents in one reviewed source batch.
 - `auto_download=false`: discovery/preflight only.
 - No source is downloaded merely because a link was found.
 - Sources with unclear relevance, broad search portals and third-party indexes default to discovery-only.
