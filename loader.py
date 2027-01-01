@@ -1501,6 +1501,10 @@ def startup_assistant(root: Path, db):
     print("AUTOMATIC STARTUP REVIEW")
     print("=" * 68)
 
+    disk_status(root)
+    print("\nSMART health (read-only):")
+    check_smart()
+
     created = initialize_layout(root)
     if created:
         print("Created missing archive folders:", ", ".join(created))
@@ -2429,6 +2433,13 @@ def download_one(root: Path, db, row):
             ),
         )
 
+        # Retain the old changed copy but mark it superseded by this re-acquisition.
+        db.execute(
+            """UPDATE files SET verification_status='SUPERSEDED'
+               WHERE url=? AND path<>?
+                 AND verification_status IN ('CHANGED','MISSING')""",
+            (url, relative),
+        )
         db.execute(
             "UPDATE candidates SET recovery_approved=0 WHERE id=?",
             (row["id"],),
