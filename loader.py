@@ -60,9 +60,9 @@ from email.message import Message
 # ============================================================
 
 APP_NAME = "EPSTEIN ARCHIVE"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
-DEFAULT_ARCHIVE = Path.home() / "EPSTEIN_ARCHIVE"
+DEFAULT_ARCHIVE = Path(os.environ.get("EPSTEIN_ARCHIVE_ROOT", str(Path.home() / "EPSTEIN_ARCHIVE"))).expanduser()
 
 DATABASE_NAME = "archive.sqlite"
 USER_AGENT = "EpsteinArchiveResearchTool/1.0"
@@ -80,6 +80,27 @@ MONITOR_INTERVAL_HOURS = 6
 
 CHUNK_SIZE = 1024 * 1024
 HTML_READ_LIMIT = 5 * 1024 * 1024
+
+# Hard limits protect the archive disk from unbounded or accidental downloads.
+MAX_FILE_BYTES = int(os.environ.get("EPSTEIN_MAX_FILE_BYTES", str(8 * 1024**3)))
+MIN_FREE_SPACE_BYTES = int(os.environ.get("EPSTEIN_MIN_FREE_SPACE_BYTES", str(20 * 1024**3)))
+
+SAFE_DOCUMENT_EXTENSIONS = {
+    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".csv",
+    ".txt", ".rtf", ".odt", ".ods", ".ppt", ".pptx", ".json", ".xml",
+}
+SAFE_DOCUMENT_CONTENT_TYPES = {
+    "application/pdf", "application/msword",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.ms-excel",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.ms-powerpoint",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/rtf", "text/rtf", "text/plain", "text/csv",
+    "application/json", "application/xml", "text/xml",
+    "application/vnd.oasis.opendocument.text",
+    "application/vnd.oasis.opendocument.spreadsheet",
+}
 
 RETRY_ATTEMPTS = 3
 RETRY_DELAY = 3
@@ -660,6 +681,7 @@ def menu():
     print("  [5] Run monitoring mode")
     print("  [6] Check disk / SMART")
     print("  [7] Export manifests")
+    print("  [8] Review/approve document downloads")
     print("  [0] Exit")
     print()
 
@@ -745,6 +767,7 @@ CREATE TABLE IF NOT EXISTS candidates (
     manual_review INTEGER DEFAULT 0,
     excluded_reason TEXT,
     download_enabled INTEGER DEFAULT 1,
+    download_approved INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY(source_id) REFERENCES sources(id)
 );
 
@@ -804,6 +827,16 @@ def connect_db(root: Path):
     conn.execute("PRAGMA foreign_keys=ON")
 
     conn.executescript(SCHEMA)
+
+    # Existing candidates are unapproved after migration and must be reviewed.
+    candidate_columns = {
+        row["name"] for row in conn.execute("PRAGMA table_info(candidates)")
+    }
+    if "download_approved" not in candidate_columns:
+        conn.execute(
+            "ALTER TABLE candidates ADD COLUMN download_approved INTEGER NOT NULL DEFAULT 0"
+        )
+
     conn.commit()
 
     return conn
@@ -835,8 +868,36 @@ def utc_now():
 # SOURCE REGISTRY
 # ============================================================
 
+def load_external_sources():
+    """Load the reviewed, versioned source registry beside loader.py."""
+    registry_path = Path(__file__).with_name("sources_2027.json")
+    if not registry_path.exists():
+        return []
+
+    try:
+        payload = json.loads(registry_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise RuntimeError(f"Cannot read {registry_path}: {exc}") from exc
+
+    sources = payload.get("sources", []) if isinstance(payload, dict) else None
+    if not isinstance(sources, list):
+        raise RuntimeError("sources_2027.json must contain a top-level 'sources' list")
+
+    validated = []
+    for source in sources:
+        required = ("name", "url", "type", "trust", "auto_download")
+        if not isinstance(source, dict) or any(key not in source for key in required):
+            raise RuntimeError(f"Invalid source registry entry: {source!r}")
+        parsed = urlparse(source["url"])
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise RuntimeError(f"Invalid source URL: {source['url']}")
+        validated.append(source)
+    return validated
+
+
 def register_sources(db):
-    for source in SOURCES:
+    # External entries are applied after built-ins so reviewed overrides win.
+    for source in list(SOURCES) + load_external_sources():
         db.execute(
             """
             INSERT INTO sources
@@ -1119,6 +1180,23 @@ def looks_like_document(url, content_type=None):
     return False
 
 
+def is_safe_document_candidate(row):
+    """Only permit review/download of text-oriented document formats."""
+    url = row["url"]
+    filename = row["filename"] or filename_from_url(url)
+    ext = extension_of(url) or Path(filename).suffix.lower()
+    content_type = (row["content_type"] or "").split(";", 1)[0].strip().lower()
+
+    if content_type.startswith(("image/", "audio/", "video/")):
+        return False
+    if "zip" in content_type or "octet-stream" in content_type:
+        return False
+
+    if ext:
+        return ext in SAFE_DOCUMENT_EXTENSIONS
+    return content_type in SAFE_DOCUMENT_CONTENT_TYPES
+
+
 def filename_from_url(url):
     name = Path(unquote(urlparse(url).path)).name
 
@@ -1339,7 +1417,8 @@ def crawl_source(db, source, source_id):
             # Known document-storage hosts are allowed as external
             # discoveries, but are not recursively crawled.
 
-            if host in allowed_hosts and depth < CRAWL_DEPTH:
+            # Document URLs are candidates, not HTML pages; don't waste crawl budget on them.
+            if host in allowed_hosts and depth < CRAWL_DEPTH and not looks_like_document(link):
                 if link not in visited:
                     queue.append((link, depth + 1))
 
@@ -1633,6 +1712,7 @@ def estimate_download(db):
         WHERE status >= 200
           AND status < 400
           AND download_enabled=1
+          AND download_approved=1
           AND manual_review=0
         """
     ).fetchone()
@@ -1659,6 +1739,8 @@ def candidates_for_download(db):
         WHERE c.status >= 200
           AND c.status < 400
           AND c.download_enabled=1
+          AND c.download_approved=1
+          AND s.auto_download=1
           AND c.manual_review=0
           AND c.excluded_reason IS NULL
         ORDER BY
@@ -1671,6 +1753,72 @@ def candidates_for_download(db):
             c.id
         """
     ).fetchall()
+
+
+def review_download_approvals(db):
+    """Approve safe document candidates source-by-source, never media or archives."""
+    rows = db.execute(
+        """
+        SELECT c.*, s.name AS source_name
+        FROM candidates c
+        JOIN sources s ON s.id=c.source_id
+        WHERE c.status >= 200 AND c.status < 400
+          AND c.manual_review=0 AND c.excluded_reason IS NULL
+          AND s.auto_download=1
+          AND c.download_approved=0
+        ORDER BY s.id, c.id
+        """
+    ).fetchall()
+
+    grouped = {}
+    for row in rows:
+        if is_safe_document_candidate(row):
+            grouped.setdefault(row["source_id"], []).append(row)
+
+    print("\nDOWNLOAD APPROVAL REVIEW")
+    print("-" * 64)
+    if not grouped:
+        print("No eligible, unapproved document candidates. Run discovery/preflight first.")
+        return
+
+    for source_id, items in grouped.items():
+        size = sum(item["expected_size"] or 0 for item in items)
+        print(
+            "[{}] {} | {} text/document files | known size {}".format(
+                source_id, items[0]["source_name"], len(items), format_bytes(size)
+            )
+        )
+
+    raw = input("\nEnter source ID to review (0 = cancel): ").strip()
+    if not raw.isdigit() or int(raw) == 0:
+        return
+
+    source_id = int(raw)
+    selected = grouped.get(source_id, [])
+    if not selected:
+        print("No eligible documents for that source ID.")
+        return
+
+    known_size = sum(item["expected_size"] or 0 for item in selected)
+    unknown = sum(1 for item in selected if item["expected_size"] is None)
+    print("\nSource: {}".format(selected[0]["source_name"]))
+    print("Eligible files:", len(selected))
+    print("Known total: {}; unknown sizes: {}".format(format_bytes(known_size), unknown))
+    print("Only PDF/office/text data formats are eligible. Images, audio, video and archives are excluded.")
+
+    if not ask_yes_no("Approve all eligible document files from this source?", False):
+        return
+
+    db.executemany(
+        "UPDATE candidates SET download_enabled=1, download_approved=1 WHERE id=?",
+        [(item["id"],) for item in selected],
+    )
+    db.commit()
+    event(
+        db, "INFO", "DOWNLOAD_APPROVAL",
+        "Approved {} document candidates from source_id={}".format(len(selected), source_id),
+    )
+    print("Approved {} files. They are now in the download queue.".format(len(selected)))
 
 
 # ============================================================
@@ -1946,7 +2094,27 @@ def download_one(root: Path, db, row):
         return False
 
     if not row["download_enabled"]:
-        log("info", f"Automatic download disabled: {url}")
+        log("info", f"Source download is not enabled: {url}")
+        return False
+
+    if not row["download_approved"]:
+        log("info", f"Document has not been approved for download: {url}")
+        return False
+
+    if not is_safe_document_candidate(row):
+        log("warning", f"Blocked non-text/media/archive download: {url}")
+        return False
+
+    usage = shutil.disk_usage(root)
+    expected_size = row["expected_size"]
+    if expected_size is not None and expected_size > MAX_FILE_BYTES:
+        log("warning", f"Blocked file larger than MAX_FILE_BYTES: {url}")
+        return False
+    if usage.free <= MIN_FREE_SPACE_BYTES:
+        log("warning", f"Preserving minimum free-space reserve; skipped: {url}")
+        return False
+    if expected_size is not None and usage.free - expected_size < MIN_FREE_SPACE_BYTES:
+        log("warning", f"Download would violate free-space reserve; skipped: {url}")
         return False
 
     folder = root / source_folder(row)
@@ -2038,6 +2206,12 @@ def download_one(root: Path, db, row):
             headers_obj,
             url,
         )
+        response_check = dict(row)
+        response_check["filename"] = filename
+        response_check["content_type"] = headers_obj.get("Content-Type", row["content_type"] or "")
+        if not is_safe_document_candidate(response_check):
+            response.close()
+            raise IOError("Server returned a non-approved media or archive type")
 
         if filename != destination.name:
             new_destination = unique_path(
@@ -2074,6 +2248,11 @@ def download_one(root: Path, db, row):
                 if not block:
                     break
 
+                current_size = (part.stat().st_size if part.exists() else 0) + len(block)
+                if current_size > MAX_FILE_BYTES:
+                    raise IOError("Download exceeded MAX_FILE_BYTES")
+                if shutil.disk_usage(root).free - len(block) < MIN_FREE_SPACE_BYTES:
+                    raise IOError("Download stopped to preserve minimum free-space reserve")
                 handle.write(block)
                 downloaded_this_session += len(block)
 
@@ -2413,7 +2592,7 @@ def retry_failed_urls(root: Path, db):
 
             time.sleep(RETRY_DELAY * attempt)
 
-        if success and row["download_enabled"] and not row["manual_review"]:
+        if success and row["download_enabled"] and row["download_approved"] and not row["manual_review"]:
             refreshed = db.execute(
                 """
                 SELECT c.*, s.name AS source_name,
@@ -2492,6 +2671,15 @@ def show_status(root: Path, db):
     print("Available URLs:      ", available_candidates)
     print("Failed URLs:         ", failed_candidates)
     print("Manual review URLs:  ", manual_count)
+    pending_approval_count = db.execute(
+        """
+        SELECT COUNT(*) FROM candidates
+        WHERE status >= 200 AND status < 400
+          AND download_enabled=1 AND download_approved=0
+          AND manual_review=0 AND excluded_reason IS NULL
+        """
+    ).fetchone()[0]
+    print("Pending approvals:   ", pending_approval_count)
     print("Local files:         ", file_count)
     print("Local file size:     ", format_bytes(total_size))
 
@@ -2777,6 +2965,9 @@ def main():
 
             elif choice == "7":
                 export_manifests(root, db)
+
+            elif choice == "8":
+                review_download_approvals(db)
 
             elif choice == "0":
                 print("\nExiting.")
