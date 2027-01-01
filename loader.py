@@ -479,6 +479,21 @@ CREATE TABLE IF NOT EXISTS file_text (
     FOREIGN KEY(file_id) REFERENCES files(id)
 );
 
+CREATE TABLE IF NOT EXISTS file_text_status (
+    file_id INTEGER PRIMARY KEY,
+    path TEXT NOT NULL,
+    sha256 TEXT NOT NULL,
+    status TEXT NOT NULL,
+    extraction_method TEXT,
+    attempted_at TEXT NOT NULL,
+    character_count INTEGER NOT NULL DEFAULT 0,
+    error TEXT,
+    FOREIGN KEY(file_id) REFERENCES files(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_file_text_status_state
+ON file_text_status(status, sha256);
+
 CREATE INDEX IF NOT EXISTS idx_candidates_status
 ON candidates(status);
 
@@ -567,6 +582,16 @@ def connect_db(root: Path):
             "CREATE VIRTUAL TABLE IF NOT EXISTS file_text_fts "
             "USING fts5(path UNINDEXED, content, tokenize='unicode61')"
         )
+        fts_count = conn.execute("SELECT COUNT(*) FROM file_text_fts").fetchone()[0]
+        text_count = conn.execute("SELECT COUNT(*) FROM file_text").fetchone()[0]
+        if fts_count != text_count:
+            # Rebuild FTS from the durable text table. This repairs older databases
+            # where file_text existed but the FTS virtual table was empty/incomplete.
+            conn.execute("DELETE FROM file_text_fts")
+            conn.execute(
+                "INSERT INTO file_text_fts(path,content) "
+                "SELECT path,content FROM file_text ORDER BY id"
+            )
         conn.execute("INSERT INTO archive_state(state_key,state_value,updated_at) "
                      "VALUES('fts5_available','1',?) "
                      "ON CONFLICT(state_key) DO UPDATE SET state_value='1',updated_at=excluded.updated_at",
@@ -579,6 +604,15 @@ def connect_db(root: Path):
             (utc_now(),)
         )
 
+    # Adopt legacy text rows as completed checkpoints. This prevents a loader
+    # upgrade from re-extracting every document that was already indexed.
+    conn.execute(
+        """INSERT OR IGNORE INTO file_text_status
+           (file_id,path,sha256,status,extraction_method,attempted_at,character_count,error)
+           SELECT file_id,path,sha256,'INDEXED',extraction_method,extracted_at,
+                  character_count,NULL
+           FROM file_text"""
+    )
     conn.commit()
     return conn
 
@@ -2860,7 +2894,8 @@ def _extract_office_xml(path):
     return "\n".join(fragments) if fragments else None
 
 
-def _ocr_pdf(path):
+def _ocr_pdf(path, max_pages=3):
+    """Opt-in OCR with a hard page cap; OCR is never the default index path."""
     pdftoppm = shutil.which("pdftoppm")
     tesseract = shutil.which("tesseract")
     pdfinfo = shutil.which("pdfinfo")
@@ -2869,13 +2904,15 @@ def _ocr_pdf(path):
 
     try:
         info = subprocess.run(
-            [pdfinfo, str(path)], capture_output=True, timeout=30, check=False
+            [pdfinfo, str(path)], capture_output=True, timeout=15, check=False
         )
         info_text = _decode_text(info.stdout + b"\n" + info.stderr)
         match = re.search(r"^Pages:\s+(\d+)", info_text, re.M)
         pages = int(match.group(1)) if match else 0
         if pages <= 0:
             return None
+        if pages > max_pages:
+            pages = max_pages
 
         languages_result = subprocess.run(
             [tesseract, "--list-langs"], capture_output=True, timeout=20, check=False
@@ -2895,14 +2932,14 @@ def _ocr_pdf(path):
                         "-r", "160", "-png", "-singlefile",
                         str(path), str(prefix),
                     ],
-                    capture_output=True, timeout=90, check=False,
+                    capture_output=True, timeout=15, check=False,
                 )
                 image_path = temp / "page.png"
                 if rendered.returncode != 0 or not image_path.exists():
                     continue
                 result = subprocess.run(
                     [tesseract, str(image_path), "stdout", "-l", language],
-                    capture_output=True, timeout=120, check=False,
+                    capture_output=True, timeout=20, check=False,
                 )
                 if result.returncode == 0:
                     text = _decode_text(result.stdout).strip()
@@ -2914,8 +2951,8 @@ def _ocr_pdf(path):
         return None
 
 
-def extract_text_for_search(path: Path):
-    """Best-effort local extraction; no network calls and no document execution."""
+def extract_text_for_search(path: Path, allow_ocr=False):
+    """Best-effort local extraction; OCR is opt-in because it is expensive."""
     suffix = path.suffix.lower()
     try:
         if suffix in (".txt", ".csv", ".json", ".xml", ".md", ".rtf", ".html", ".htm"):
@@ -2941,17 +2978,21 @@ def extract_text_for_search(path: Path):
             if executable:
                 result = subprocess.run(
                     [executable, "-layout", str(path), "-"],
-                    capture_output=True, timeout=180, check=False,
+                    capture_output=True, timeout=60, check=False,
                 )
                 text = _decode_text(result.stdout).strip()
                 if result.returncode == 0 and len(text) >= 20:
                     return text, "pdftotext"
-            text = _ocr_pdf(path)
-            if text:
-                return text, "tesseract-ocr"
-            return None, "no-pdf-extractor"
+            if allow_ocr:
+                text = _ocr_pdf(path, max_pages=3)
+                if text:
+                    return text, "tesseract-ocr"
+                return None, "ocr-no-text"
+            return None, "no-pdf-text-layer"
 
         if suffix in (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp"):
+            if not allow_ocr:
+                return None, "ocr-disabled"
             tesseract = shutil.which("tesseract")
             if tesseract:
                 languages_result = subprocess.run(
@@ -2973,72 +3014,151 @@ def extract_text_for_search(path: Path):
         return None, "extraction-error"
 
 
-def index_search_content(root: Path, db):
-    print("\n[CONTENT INDEX] Extracting searchable text")
+def content_index_status(db):
+    total = db.execute(
+        "SELECT COUNT(*) FROM files WHERE verification_status!='MISSING'"
+    ).fetchone()[0]
+    indexed = db.execute(
+        """SELECT COUNT(*) FROM file_text_status s
+           JOIN files f ON f.id=s.file_id
+           WHERE s.status='INDEXED' AND s.sha256=f.sha256
+             AND f.verification_status!='MISSING'"""
+    ).fetchone()[0]
+    skipped = db.execute(
+        """SELECT COUNT(*) FROM file_text_status s
+           JOIN files f ON f.id=s.file_id
+           WHERE s.status IN ('NO_TEXT','UNSUPPORTED','OCR_DISABLED','ERROR')
+             AND s.sha256=f.sha256 AND f.verification_status!='MISSING'"""
+    ).fetchone()[0]
+    pending = max(0, total - indexed - skipped)
+    ocr_pending = db.execute(
+        """SELECT COUNT(*) FROM file_text_status s
+           JOIN files f ON f.id=s.file_id
+           WHERE s.status IN ('OCR_DISABLED','NO_TEXT')
+             AND s.sha256=f.sha256 AND f.verification_status!='MISSING'"""
+    ).fetchone()[0]
+    return {
+        "total": total, "indexed": indexed, "skipped": skipped,
+        "pending": pending, "ocr_pending": ocr_pending
+    }
+
+
+def index_search_content(root: Path, db, max_files=50, max_seconds=120, allow_ocr=False):
+    """Resume a bounded batch. Every file outcome is committed immediately."""
+    print("\n[CONTENT INDEX] Resumable local text extraction")
+    print("Batch limit: {} files / {} seconds".format(max_files, max_seconds))
+    print("OCR:", "enabled (max 3 pages per PDF)" if allow_ocr else "disabled for speed")
+    started = time.monotonic()
+    processed = 0
     indexed = 0
-    unchanged = 0
-    unavailable = 0
+    skipped = 0
     errors = 0
 
-    for path in iter_archive_files(root):
+    paths = iter_archive_files(root)
+    for path in paths:
+        if processed >= max_files or time.monotonic() - started >= max_seconds:
+            break
         relative = str(path.relative_to(root))
         file_row = db.execute(
             """SELECT id,sha256,verification_status FROM files
                WHERE path=?""",
             (relative,),
         ).fetchone()
-        if not file_row or file_row["verification_status"] == "MISSING":
+        if not file_row or file_row["verification_status"] == "MISSING" or not file_row["sha256"]:
             continue
 
         previous = db.execute(
-            "SELECT sha256 FROM file_text WHERE file_id=?",
+            "SELECT sha256,status FROM file_text_status WHERE file_id=?",
             (file_row["id"],),
         ).fetchone()
         if previous and previous["sha256"] == file_row["sha256"]:
-            unchanged += 1
-            continue
+            retry_for_ocr = allow_ocr and previous["status"] in ("OCR_DISABLED", "NO_TEXT")
+            if not retry_for_ocr:
+                continue
 
-        text, method = extract_text_for_search(path)
-        if not text:
-            unavailable += 1
-            continue
-
-        # Keep a bounded text index; original documents remain untouched.
-        text = text[:5_000_000]
-        now = utc_now()
-        db.execute(
-            """INSERT INTO file_text
-               (file_id,path,sha256,extraction_method,extracted_at,character_count,content)
-               VALUES(?,?,?,?,?,?,?)
-               ON CONFLICT(file_id) DO UPDATE SET
-                 path=excluded.path,sha256=excluded.sha256,
-                 extraction_method=excluded.extraction_method,
-                 extracted_at=excluded.extracted_at,
-                 character_count=excluded.character_count,
-                 content=excluded.content""",
-            (file_row["id"], relative, file_row["sha256"], method, now, len(text), text),
-        )
+        # If a file changed, remove stale searchable text before attempting extraction.
+        db.execute("DELETE FROM file_text WHERE file_id=?", (file_row["id"],))
         try:
             db.execute("DELETE FROM file_text_fts WHERE path=?", (relative,))
-            db.execute(
-                "INSERT INTO file_text_fts(path,content) VALUES(?,?)",
-                (relative, text),
-            )
         except sqlite3.OperationalError:
             pass
 
-        indexed += 1
-        if indexed % 20 == 0:
-            db.commit()
-            print("Indexed text documents:", indexed)
+        text, method = extract_text_for_search(path, allow_ocr=allow_ocr)
+        now = utc_now()
+        if text:
+            text = text[:5_000_000]
+            db.execute(
+                """INSERT INTO file_text
+                   (file_id,path,sha256,extraction_method,extracted_at,character_count,content)
+                   VALUES(?,?,?,?,?,?,?)
+                   ON CONFLICT(file_id) DO UPDATE SET
+                     path=excluded.path,sha256=excluded.sha256,
+                     extraction_method=excluded.extraction_method,
+                     extracted_at=excluded.extracted_at,
+                     character_count=excluded.character_count,
+                     content=excluded.content""",
+                (file_row["id"], relative, file_row["sha256"], method, now, len(text), text),
+            )
+            try:
+                db.execute(
+                    "INSERT INTO file_text_fts(path,content) VALUES(?,?)",
+                    (relative, text),
+                )
+            except sqlite3.OperationalError:
+                pass
+            status = "INDEXED"
+            indexed += 1
+        else:
+            if method == "extraction-error":
+                status = "ERROR"
+                errors += 1
+            elif method in ("unsupported-format", "no-pdf-text-layer"):
+                status = "NO_TEXT"
+                skipped += 1
+            elif method in ("ocr-disabled", "no-pdf-extractor"):
+                status = "OCR_DISABLED"
+                skipped += 1
+            else:
+                status = "UNSUPPORTED"
+                skipped += 1
+
+        db.execute(
+            """INSERT INTO file_text_status
+               (file_id,path,sha256,status,extraction_method,attempted_at,character_count,error)
+               VALUES(?,?,?,?,?,?,?,?)
+               ON CONFLICT(file_id) DO UPDATE SET
+                 path=excluded.path,sha256=excluded.sha256,status=excluded.status,
+                 extraction_method=excluded.extraction_method,
+                 attempted_at=excluded.attempted_at,
+                 character_count=excluded.character_count,error=excluded.error""",
+            (file_row["id"], relative, file_row["sha256"], status, method, now,
+             len(text) if text else 0, method if status == "ERROR" else None),
+        )
+        # Durable checkpoint after every file: interruption cannot lose prior work.
+        db.commit()
+        processed += 1
+        if processed % 10 == 0:
+            state = content_index_status(db)
+            print(
+                "Batch: {} processed; total indexed {}; skipped {}; pending {}.".format(
+                    processed, state["indexed"], state["skipped"], state["pending"]
+                )
+            )
 
     db.commit()
+    state = content_index_status(db)
     set_archive_state(db, "last_content_index_at", utc_now())
     summary = {
-        "indexed": indexed,
-        "already_indexed": unchanged,
-        "no_text_or_unsupported": unavailable,
-        "errors": errors,
+        "processed_this_batch": processed,
+        "indexed_this_batch": indexed,
+        "skipped_this_batch": skipped,
+        "errors_this_batch": errors,
+        "total": state["total"],
+        "indexed_total": state["indexed"],
+        "skipped_total": state["skipped"],
+        "pending": state["pending"],
+        "ocr_enabled": bool(allow_ocr),
+        "more_batches_required": state["pending"] > 0,
     }
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     return summary
@@ -3062,16 +3182,19 @@ def search_content(db, query, limit=50):
     if fts:
         phrase = '"' + query.replace('"', '""') + '"'
         try:
-            return db.execute(
+            rows = db.execute(
                 """SELECT f.path,f.size,f.verification_status,
                           snippet(file_text_fts,1,'[',']',' … ',12) AS excerpt
                    FROM file_text_fts
-                   JOIN files f ON f.path=file_text_fts.path
+                   JOIN file_text t ON t.path=file_text_fts.path
+                   JOIN files f ON f.id=t.file_id AND f.sha256=t.sha256
                    WHERE file_text_fts MATCH ?
                      AND f.verification_status!='MISSING'
                    LIMIT ?""",
                 (phrase, limit),
             ).fetchall()
+            if rows:
+                return rows
         except sqlite3.OperationalError:
             pass
 
@@ -3081,6 +3204,7 @@ def search_content(db, query, limit=50):
                   substr(t.content,max(1,instr(lower(t.content),?)-100),300) AS excerpt
            FROM file_text t JOIN files f ON f.id=t.file_id
            WHERE lower(t.content) LIKE ?
+             AND t.sha256=f.sha256
              AND f.verification_status!='MISSING'
            LIMIT ?""",
         (query.lower(), pattern, limit),
@@ -3089,53 +3213,67 @@ def search_content(db, query, limit=50):
 
 def search_menu(root: Path, db):
     while True:
+        state = content_index_status(db)
         print("\nSEARCH")
         print("[1] По имени файла, пути, URL или SHA-256")
-        print("[2] По извлечённому содержимому / OCR")
+        print("[2] По уже проиндексированному содержимому")
+        print("[3] Продолжить / возобновить индексацию (пакет до 50 файлов или 2 минут)")
+        print("[4] OCR при индексации (медленно; PDF максимум 50 страниц на файл)")
         print("[0] Назад")
+        print(
+            "Индекс содержимого: {}/{}; пропущено {}; ожидают {}.".format(
+                state["indexed"], state["total"], state["skipped"], state["pending"]
+            )
+        )
         choice = input("Выбор: ").strip()
         if choice == "0":
             return
-        query = input("Поисковый запрос: ").strip()
-        if not query:
-            continue
-
-        if choice == "1":
-            results = search_files(db, query)
-            print("\nНайдено:", len(results))
-            for row in results:
-                print(
-                    "{} | {} | {} | {}".format(
-                        row["path"], format_bytes(row["size"]),
-                        row["verification_status"], row["url"] or ""
+        if choice in ("1", "2"):
+            query = input("Поисковый запрос: ").strip()
+            if not query:
+                continue
+            if choice == "1":
+                results = search_files(db, query)
+                print("\nНайдено:", len(results))
+                for row in results:
+                    print(
+                        "{} | {} | {} | {}".format(
+                            row["path"], format_bytes(row["size"]),
+                            row["verification_status"], row["url"] or ""
+                        )
                     )
-                )
-        elif choice == "2":
-            indexed = db.execute("SELECT COUNT(*) FROM file_text").fetchone()[0]
-            total = db.execute(
-                "SELECT COUNT(*) FROM files WHERE verification_status!='MISSING'"
-            ).fetchone()[0]
-            if indexed < total:
-                context = {"indexed": indexed, "files": total}
-                if assistant_prompt(
-                    db, "build_content_index", context,
-                    "Полнотекстовый индекс содержит {}/{} файлов. "
-                    "Для поиска нужно извлечь текст из поддерживаемых документов. "
-                    "Для PDF при наличии pdftotext/Tesseract может потребоваться длительная обработка.".format(
-                        indexed, total
-                    ),
-                    "Построить или обновить индекс содержимого сейчас?",
-                ):
-                    index_search_content(root, db)
-            results = search_content(db, query)
-            print("\nНайдено:", len(results))
-            for row in results:
-                print(
-                    "{} | {} | {}".format(
-                        row["path"], format_bytes(row["size"]),
-                        (row["excerpt"] or "").replace("\n", " ")[:300]
+            else:
+                results = search_content(db, query)
+                print("\nНайдено:", len(results))
+                if state["pending"]:
+                    print(
+                        "Индекс неполный: {} файлов ещё ожидают обработки. "
+                        "Поиск выполнен по уже сохранённой части.".format(state["pending"])
                     )
-                )
+                for row in results:
+                    print(
+                        "{} | {} | {}".format(
+                            row["path"], format_bytes(row["size"]),
+                            (row["excerpt"] or "").replace("\n", " ")[:300]
+                        )
+                    )
+        elif choice == "3":
+            if state["pending"] == 0:
+                print("Все файлы обработаны; новых файлов для индексации нет.")
+                continue
+            index_search_content(root, db, max_files=50, max_seconds=120, allow_ocr=False)
+        elif choice == "4":
+            if state["ocr_pending"] == 0:
+                print("Нет файлов, ожидающих OCR. Сначала выполните обычную индексацию.")
+                continue
+            if assistant_prompt(
+                db, "enable_ocr_indexing",
+                {"ocr_pending": state["ocr_pending"]},
+                "OCR может быть очень медленным. Обработка ограничена первыми 3 страницами PDF; "
+                "результат сохраняется после каждого файла.",
+                "Включить OCR для следующего пакета?",
+            ):
+                index_search_content(root, db, max_files=1, max_seconds=120, allow_ocr=True)
         else:
             print("Неизвестный пункт.")
 
