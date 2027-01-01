@@ -1406,15 +1406,232 @@ def retry_candidate_probes(db, rows):
 # ============================================================
 
 def disk_status(root: Path):
-    usage = shutil.disk_usage(root)
+    """Report the whole partition, not just the EPSTEIN subdirectory."""
+    usage = shutil.disk_usage(SCRIPT_DIR)
+    volume = detect_volume(SCRIPT_DIR)
+    archive_size = 0
+    for path in iter_archive_files(root):
+        try:
+            archive_size += path.stat().st_size
+        except OSError:
+            pass
 
     print("\nDISK STATUS")
-    print("-" * 50)
-    print("Total:     ", format_bytes(usage.total))
-    print("Used:      ", format_bytes(usage.used))
-    print("Free:      ", format_bytes(usage.free))
-
+    print("-" * 64)
+    print("Mount point:       ", volume["mountpoint"])
+    print("Device:            ", volume["device"])
+    print("Filesystem:        ", volume["filesystem"])
+    print("Total capacity:    ", format_bytes(usage.total))
+    print("Used on partition: ", format_bytes(usage.used))
+    print("Free:              ", format_bytes(usage.free))
+    print("EPSTEIN data:      ", format_bytes(archive_size))
+    print("Free after reserve:", format_bytes(max(0, usage.free - MIN_FREE_SPACE_BYTES)))
     return usage
+
+
+def acquire_lock(root: Path):
+    """Prevent two loader processes from modifying one archive concurrently."""
+    lock_path = root / "00_ADMIN" / "loader.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+
+    def pid_is_alive(pid):
+        if pid <= 0:
+            return False
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+
+    if lock_path.exists():
+        try:
+            previous = json.loads(lock_path.read_text(encoding="utf-8"))
+            old_pid = int(previous.get("pid", -1))
+        except Exception:
+            old_pid = -1
+        if pid_is_alive(old_pid):
+            raise SystemExit("Another loader instance is active (PID {}).".format(old_pid))
+        lock_path.unlink(missing_ok=True)
+        print("Removed stale loader lock from a previous interrupted session.")
+
+    payload = {
+        "pid": os.getpid(),
+        "started_at": utc_now(),
+        "script": str(Path(__file__).resolve()),
+    }
+    try:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False)
+            handle.flush()
+            os.fsync(handle.fileno())
+    except FileExistsError:
+        raise SystemExit("Another loader process acquired the lock.")
+    return lock_path
+
+
+def release_lock(lock_path: Path):
+    try:
+        payload = json.loads(lock_path.read_text(encoding="utf-8"))
+        if int(payload.get("pid", -1)) == os.getpid():
+            lock_path.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def database_health(db):
+    try:
+        result = db.execute("PRAGMA integrity_check").fetchone()[0]
+        print("SQLite integrity:", result)
+        return result == "ok"
+    except sqlite3.DatabaseError as exc:
+        print("SQLite integrity check failed:", exc)
+        return False
+
+
+def startup_assistant(root: Path, db):
+    """Perform safe preparation, explain recommendations, and ask before costly work."""
+    print("\n" + "=" * 68)
+    print("AUTOMATIC STARTUP REVIEW")
+    print("=" * 68)
+
+    created = initialize_layout(root)
+    if created:
+        print("Created missing archive folders:", ", ".join(created))
+        record_assistant_activity(
+            db, "create_missing_directories",
+            "Create required EPSTEIN archive directories",
+            "created: {}".format(", ".join(created)),
+        )
+    else:
+        print("Archive directory structure: OK")
+
+    if not database_health(db):
+        raise SystemExit(
+            "Database integrity is not OK. No repair or download was attempted. "
+            "Restore a verified backup or inspect the database first."
+        )
+
+    register_sources(db)
+    preview = archive_preview(root)
+    print("\nExisting archive:")
+    print("Files:           ", preview["files"])
+    print("Data size:       ", format_bytes(preview["bytes"]))
+    print("Unreadable paths:", preview["unreadable"])
+
+    first_inventory = get_archive_state(db, "initial_inventory_done") != "1"
+    if first_inventory:
+        if preview["files"] == 0:
+            result = inventory(root, db, force_hash=True)
+            set_archive_state(db, "initial_inventory_done", "1")
+            record_assistant_activity(
+                db, "initial_inventory",
+                "Initialize the local archive index",
+                "completed automatically: empty archive; {}".format(result),
+            )
+        else:
+            context = {
+                "files": preview["files"],
+                "bytes": preview["bytes"],
+                "newest_mtime_ns": preview["newest_mtime_ns"],
+            }
+            approved = assistant_prompt(
+                db,
+                "initial_inventory",
+                context,
+                "Обнаружены файлы, но первичная инвентаризация ещё не выполнена. "
+                "Нужно прочитать файлы, вычислить SHA-256 и внести их в SQLite. "
+                "Объём чтения: {}.".format(format_bytes(preview["bytes"])),
+                "Выполнить первичную инвентаризацию сейчас?",
+            )
+            if approved:
+                result = inventory(root, db, force_hash=True)
+                set_archive_state(db, "initial_inventory_done", "1")
+                record_assistant_activity(
+                    db, "initial_inventory",
+                    "Initialize the local archive index",
+                    "completed: {}".format(result),
+                )
+    else:
+        result = inventory(root, db, force_hash=False)
+        if result["new"] or result["changed"] or result["missing"] or result["errors"]:
+            print("\nIncremental inventory detected changes:")
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        else:
+            print("Incremental inventory: no changes detected.")
+
+    last_full = get_archive_state(db, "last_full_hash_at")
+    files_now = db.execute(
+        "SELECT COUNT(*) FROM files WHERE verification_status!='MISSING'"
+    ).fetchone()[0]
+    if files_now:
+        due = True
+        if last_full:
+            try:
+                due = (datetime.now(timezone.utc) - datetime.fromisoformat(last_full)).days >= 30
+            except ValueError:
+                due = True
+        if due:
+            context = {"files": files_now, "last_full_hash_at": last_full}
+            if assistant_prompt(
+                db,
+                "periodic_deep_hash",
+                context,
+                "Полная проверка SHA-256 не выполнялась 30 дней или ещё ни разу. "
+                "Она перечитает {} файлов, но не будет их изменять.".format(files_now),
+                "Запустить глубокую проверку целостности?",
+            ):
+                verify_inventory(root, db)
+
+    last_sources = get_archive_state(db, "last_source_discovery_at")
+    source_due = True
+    if last_sources:
+        try:
+            source_due = (datetime.now(timezone.utc) - datetime.fromisoformat(last_sources)).days >= 7
+        except ValueError:
+            source_due = True
+    if source_due:
+        context = {
+            "source_count": db.execute("SELECT COUNT(*) FROM sources").fetchone()[0],
+            "last_source_discovery_at": last_sources,
+        }
+        if assistant_prompt(
+            db,
+            "refresh_source_index",
+            context,
+            "Индекс источников ещё не обновлялся или ему больше семи дней. "
+            "Можно проверить доступность источников и найти новые ссылки. "
+            "Загрузка документов автоматически не начнётся.",
+            "Выполнить переиндексацию публичных источников сейчас?",
+        ):
+            probe_sources(db)
+            discover_all(db)
+            probe_candidates(db)
+            set_archive_state(db, "last_source_discovery_at", utc_now())
+            export_manifests(root, db)
+            record_assistant_activity(
+                db, "refresh_source_index",
+                "Refresh public source indexes",
+                "source discovery and preflight completed",
+            )
+
+    staging = root / "99_STAGING" / "DOWNLOADING"
+    partials = list(staging.glob("*.part")) if staging.exists() else []
+    if partials:
+        print("\nInterrupted download fragments:", len(partials))
+        print("They are preserved; approved downloads can resume from Synchronization.")
+
+    pending = db.execute(
+        """SELECT COUNT(*) FROM candidates
+           WHERE status>=200 AND status<400 AND download_enabled=1
+             AND download_approved=0 AND manual_review=0"""
+    ).fetchone()[0]
+    print("\nPending document approvals:", pending)
+    print("Startup review finished. No unapproved document has been downloaded.")
 
 
 def format_bytes(value):
