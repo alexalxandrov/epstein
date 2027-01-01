@@ -29,7 +29,7 @@ The loader checks that its own directory is the root of a mounted partition. It 
 
 - Python 3.9+ (standard library only for core functions).
 - Optional: `smartmontools` for SMART diagnostics.
-- Optional: Poppler utilities (`pdftotext`, `pdfinfo`, `pdftoppm`) for PDF text extraction/OCR pipeline.
+- Optional: Poppler utilities (`pdftotext`, `pdfinfo`, `pdftoppm`) for PDF text extraction and explicitly enabled, bounded OCR.
 - Optional: Tesseract OCR, with `eng` and/or `rus` language data.
 
 No Ollama, cloud API, external Python package, separate source registry or separate search server is required.
@@ -56,7 +56,9 @@ Expensive work is proposed with a reason and an estimate. Clear, reversible hous
 
 - **1. Synchronization** — check source availability, crawl public index pages, discover document links, preflight, review approvals, calculate net download size and download approved items.
 - **2. Archive check** — back up SQLite, reconcile the file tree, optionally recalculate all SHA-256 values, report missing/changed files and duplicates, and offer recovery of only the explicitly approved affected documents.
-- **3. Search by files or content** — find by path/name/URL/hash, or search extracted document text via SQLite FTS5 (with LIKE fallback).
+- **3. Search by files or content** — find by path/name/URL/hash, or search the already indexed text via SQLite FTS5 (with LIKE fallback). Searching never starts a full index job.
+
+Content indexing is resumable: each file result is committed immediately to SQLite, including unsupported/failed extraction outcomes. The loader processes at most 50 files or 2 minutes per normal batch, then can be resumed from the search menu. OCR is opt-in, limited to the first 5 pages of each PDF, and is processed in smaller batches. Existing text-index rows are migrated into the checkpoint table; an incomplete FTS5 table is rebuilt from saved text on startup.
 - **0. Exit** — commit SQLite and close the process lock safely.
 
 ## Smart inventory
