@@ -1551,6 +1551,7 @@ def startup_assistant(root: Path, db):
             if approved:
                 result = inventory(root, db, force_hash=True)
                 set_archive_state(db, "initial_inventory_done", "1")
+                set_archive_state(db, "last_full_hash_at", utc_now())
                 record_assistant_activity(
                     db, "initial_inventory",
                     "Initialize the local archive index",
@@ -1704,34 +1705,66 @@ def check_smart():
 # DOWNLOAD ESTIMATION
 # ============================================================
 
+def plan_downloads(db):
+    """Subtract already-present documents from the approved download plan."""
+    new_rows = []
+    repair_rows = []
+    already_present = 0
+    conflicts = 0
+    unknown_size = 0
+    known_bytes = 0
+
+    for candidate in candidates_for_download(db):
+        existing = db.execute(
+            """SELECT * FROM files WHERE url=?
+               ORDER BY id DESC LIMIT 1""",
+            (candidate["url"],),
+        ).fetchone()
+
+        if existing:
+            local_path = ARCHIVE_ROOT / existing["path"]
+            if local_path.exists() and existing["verification_status"] != "MISSING":
+                if existing["verification_status"] == "CHANGED":
+                    conflicts += 1
+                    continue
+                if candidate["expected_size"] is None or existing["size"] == candidate["expected_size"]:
+                    already_present += 1
+                    continue
+                # Remote size differs from the indexed local copy. Preserve the old
+                # file and treat the new download as a separate version candidate.
+                repair_rows.append(candidate)
+            else:
+                repair_rows.append(candidate)
+        else:
+            new_rows.append(candidate)
+
+        if candidate["expected_size"] is None:
+            unknown_size += 1
+        else:
+            known_bytes += candidate["expected_size"]
+
+    return {
+        "rows": new_rows + repair_rows,
+        "new": len(new_rows),
+        "repair_or_update": len(repair_rows),
+        "already_present": already_present,
+        "conflicts": conflicts,
+        "unknown_size": unknown_size,
+        "known_bytes": known_bytes,
+    }
+
+
 def estimate_download(db):
-    row = db.execute(
-        """
-        SELECT
-            COUNT(*) AS total,
-            SUM(c.expected_size) AS known_size,
-            SUM(CASE WHEN c.expected_size IS NULL THEN 1 ELSE 0 END)
-                AS unknown_size
-        FROM candidates c
-        JOIN sources s ON s.id=c.source_id
-        WHERE c.status >= 200
-          AND c.status < 400
-          AND c.download_enabled=1
-          AND c.download_approved=1
-          AND s.auto_download=1
-          AND c.manual_review=0
-        """
-    ).fetchone()
-
-    known_size = row["known_size"] or 0
-
-    print("\nDOWNLOAD ESTIMATE")
-    print("-" * 50)
-    print("Available candidates:", row["total"])
-    print("Known total size:    ", format_bytes(known_size))
-    print("Unknown-size URLs:   ", row["unknown_size"])
-
-    return known_size, row["unknown_size"]
+    plan = plan_downloads(db)
+    print("\nDOWNLOAD PLAN")
+    print("-" * 56)
+    print("New documents:          ", plan["new"])
+    print("Missing/update candidates:", plan["repair_or_update"])
+    print("Already present:        ", plan["already_present"])
+    print("Local changed/conflicts:", plan["conflicts"])
+    print("Unknown sizes:          ", plan["unknown_size"])
+    print("Required known bytes:   ", format_bytes(plan["known_bytes"]))
+    return plan["known_bytes"], plan["unknown_size"]
 
 
 def candidates_for_download(db):
@@ -2469,13 +2502,20 @@ def download_one(root: Path, db, row):
 # ============================================================
 
 def download_all(root: Path, db):
-    rows = candidates_for_download(db)
+    plan = plan_downloads(db)
+    rows = plan["rows"]
 
     print("\nDOWNLOAD QUEUE")
     print("-" * 50)
     print("Items:", len(rows))
 
     known_size, unknown_count = estimate_download(db)
+
+    if not rows:
+        print("Nothing new or missing is approved for download.")
+        if plan["conflicts"]:
+            print("Changed local files need review; they will not be overwritten.")
+        return
 
     usage = disk_status(root)
 
@@ -2546,8 +2586,7 @@ def download_all(root: Path, db):
     print("Completed:", completed)
     print("Failed:   ", failed)
 
-    inventory(root, db)
-    verify_inventory(root, db)
+    inventory(root, db, force_hash=False)
 
 
 # ============================================================
