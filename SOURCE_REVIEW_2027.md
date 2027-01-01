@@ -2,7 +2,7 @@
 
 ## Summary
 
-This repository is currently a single-file Python 3.9+ collector (`loader.py`). The built-in list was last committed on 2026-11-20. This review adds a versioned, external registry rather than continuing to grow a hard-coded list.
+The runtime is a single-file Python 3.9+ collector (`loader.py`). The reviewed 58-entry 2027 source registry is embedded into that file, so the deployed loader has no external registry dependency. The Git repository retains this review document as development provenance.
 
 The reviewed primary entry points are:
 
