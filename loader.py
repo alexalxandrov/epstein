@@ -974,6 +974,8 @@ def is_safe_document_candidate(row):
 
     if content_type.startswith(("image/", "audio/", "video/")):
         return False
+    if content_type in ("text/html", "application/xhtml+xml", "text/javascript", "application/javascript"):
+        return False
     if "zip" in content_type:
         return False
 
