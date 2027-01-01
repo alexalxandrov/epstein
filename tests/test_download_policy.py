@@ -23,6 +23,11 @@ class DownloadPolicyTests(unittest.TestCase):
             self.row("https://example.org/release.pdf", "release.pdf", "image/jpeg")
         ))
 
+    def test_html_error_page_is_blocked_even_with_pdf_url(self):
+        self.assertFalse(loader.is_safe_document_candidate(
+            self.row("https://example.org/report.pdf", "report.pdf", "text/html")
+        ))
+
     def test_archives_are_blocked(self):
         self.assertFalse(loader.is_safe_document_candidate(
             self.row("https://example.org/archive.zip", "archive.zip", "application/zip")
