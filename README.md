@@ -1,102 +1,103 @@
-# Epstein public-record archive loader
+# EPSTEIN ARCHIVE — Smart Loader
 
-A local-first Python collector for publicly released text and document records. The current branch prepares the loader for a dedicated archive disk and a reviewed 2027 source index.
+A single-file, local-first manager for a public-record archive. The executable is **loader.py**; the complete 2027 source registry is embedded in that file. The SQLite database, manifests, logs, staging area and all archived files are stored only beneath **EPSTEIN/**.
 
-## Current version
+## Required layout on the archive partition
 
-- Loader: **1.1.0**
-- Source registry: `sources_2027.json` (**58** seeds)
-- Storage: local filesystem + SQLite
-- File integrity: SHA-256
-- Downloads: resumable, with explicit source-level approval
-- Payload scope: PDF, Office, text, CSV, JSON, XML
-- Excluded payloads: images, audio, video, compressed archives and unknown binary files
+Place `loader.py` directly in the root of the mounted partition:
 
-## Quick start (Linux)
-
-Install Python 3.9+ and clone the repository:
-
-```bash
-git clone https://github.com/alexalxandrov/epstein.git
-cd epstein
+```text
+<mounted-partition>/
+├── loader.py
+└── EPSTEIN/                 # created automatically
+    ├── 00_ADMIN/
+    ├── 01_RAW_OFFICIAL/
+    ├── 02_MEDIA_ARCHIVES/
+    ├── 03_SECONDARY_ARCHIVES/
+    ├── 04_COMMUNITY_RESEARCH/
+    ├── 05_DERIVED/
+    ├── 06_DATABASE/
+    ├── 07_MANIFESTS/
+    ├── 08_MONITORING/
+    ├── 09_LOGS/
+    └── 99_STAGING/
 ```
 
-Identify the new disk and its mount point before configuring the archive path:
+The loader checks that its own directory is the root of a mounted partition. It refuses to silently switch to a home directory or another disk. On Linux it reads mount information and read/write status. If the script is on the system root filesystem, it asks for an explicit confirmation.
+
+## Requirements
+
+- Python 3.9+ (standard library only for core functions).
+- Optional: `smartmontools` for SMART diagnostics.
+- Optional: Poppler utilities (`pdftotext`, `pdfinfo`, `pdftoppm`) for PDF text extraction/OCR pipeline.
+- Optional: Tesseract OCR, with `eng` and/or `rus` language data.
+
+No Ollama, cloud API, external Python package, separate source registry or separate search server is required.
+
+## Run
 
 ```bash
-lsblk -f
+python3 loader.py
 ```
 
-Mount it using its filesystem UUID and type. Example only (replace the UUID and filesystem type with the values reported by `lsblk -f`):
+The program automatically creates missing folders and initialises/migrates SQLite inside `EPSTEIN/`. Before the main menu it:
 
-```bash
-sudo mkdir -p /mnt/epstein-archive
-sudo mount UUID=<YOUR-UUID> /mnt/epstein-archive
-sudo chown "$USER:$USER" /mnt/epstein-archive
-export EPSTEIN_ARCHIVE_ROOT=/mnt/epstein-archive
-```
+1. Identifies the partition and reports capacity, used/free bytes, filesystem and mount state.
+2. Checks SQLite integrity and the archive layout.
+3. Performs a metadata-based incremental inventory.
+4. Hashes newly discovered or changed files and records prior hashes in version history.
+5. Recommends the first full inventory, periodic full SHA-256 verification and source re-index when due.
+6. Remembers accepted/declined recommendations for an unchanged context.
+7. Preserves interrupted `.part` downloads for later resume.
 
-Create a virtual environment and run the loader:
+Expensive work is proposed with a reason and an estimate. Clear, reversible housekeeping (such as creating required directories) runs without prompting. No file is automatically deleted.
 
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python loader.py
-```
+## Main menu
 
-At first run, enter the archive mount point if it is not already configured in `EPSTEIN_ARCHIVE_ROOT`.
+- **1. Synchronization** — check source availability, crawl public index pages, discover document links, preflight, review approvals, calculate net download size and download approved items.
+- **2. Archive check** — back up SQLite, reconcile the file tree, optionally recalculate all SHA-256 values, report missing/changed files and duplicates.
+- **3. Search by files or content** — find by path/name/URL/hash, or search extracted document text via SQLite FTS5 (with LIKE fallback).
+- **0. Exit** — commit SQLite and close the process lock safely.
 
-## First migration / existing archive
+## Smart inventory
 
-1. Stop any currently running loader process.
-2. Back up the existing archive and `06_DATABASE/archive.sqlite`.
-3. Start this version with the new archive root.
-4. Select **Verify existing archive** to inventory files and compare SHA-256 checksums.
-5. Select **Discovery + preflight** to refresh source availability and discover new document links.
-6. Open **Review/approve document downloads** (menu option 8). The loader groups eligible document links by source and shows known size before asking for approval.
-7. Approve only the listed candidate IDs for individual files, or explicitly approve all eligible documents from the chosen source.
-8. Start downloads only after reviewing the source, file names, URLs and estimated storage use.
+The archive index records relative path, size, SHA-256, modification time, inode/device, first-seen time, source URL and verification state. Unchanged file signatures skip a full content read during routine inventory. Changed/new files are hashed immediately. Full verification forces SHA-256 recomputation for every indexed archive file.
 
-The migration adds `download_approved=0` to pre-existing candidates. Existing downloaded files are preserved. Existing pending URLs are not automatically re-downloaded.
+The following states are kept distinct: discovered, verified, changed, missing. Previous hashes are preserved in `file_versions`; changed originals are not overwritten.
 
-## Storage limits
+Control directories (`00_ADMIN`, `06_DATABASE`, `07_MANIFESTS`, `08_MONITORING`, `09_LOGS`, `99_STAGING`) are deliberately excluded from content inventory so the database and its own reports do not recursively index themselves.
 
-Defaults:
+## Smart recommendations and decisions
 
-- Maximum individual file size: **8 GiB** (`EPSTEIN_MAX_FILE_BYTES`)
-- Minimum free space reserve: **20 GiB** (`EPSTEIN_MIN_FREE_SPACE_BYTES`)
+Every recommendation records the context, time, decision and result. A refusal for an unchanged context is not repeated on every startup. A materially changed archive or a newly stale source index can trigger a new recommendation. The user can always run synchronization, archive check or search manually.
 
-These limits can be overridden through environment variables after assessing the actual disk and archive profile. Keep adequate space for the database, WAL files, staging, manifests and future re-indexes.
+The program never silently:
+- overwrites or deletes an archived original;
+- downloads a document without source/file approval;
+- repairs a filesystem or changes partition formatting;
+- bypasses authentication, access controls or source rate limits.
+
+## Download safeguards
+
+- Maximum single file: 8 GiB (`EPSTEIN_MAX_FILE_BYTES`).
+- Minimum free-space reserve: 20 GiB (`EPSTEIN_MIN_FREE_SPACE_BYTES`).
+- Download queue excludes files already present and matching their recorded size/state.
+- Modified local files are treated as conflicts and are not silently replaced.
+- Only PDF, Office, text, CSV, JSON and XML payloads are eligible. Image/audio/video/compressed archives and unknown binary content are blocked.
 
 ## Source registry
 
-Edit `sources_2027.json` to review names, URLs, trust levels and download eligibility. Each source entry includes a note and review date.
+The reviewed 58-entry 2027 source registry is embedded into `loader.py`. The standalone runtime file does not need `sources_2027.json`. See [SOURCE_REVIEW_2027.md](SOURCE_REVIEW_2027.md) for provenance and coverage limitations.
 
-- `auto_download=true`: the source may appear in the explicit approval screen.
-- Approval can be granted to selected candidate IDs one by one, or to all eligible documents in one reviewed source batch.
-- `auto_download=false`: discovery/preflight only.
-- No source is downloaded merely because a link was found.
-- Sources with unclear relevance, broad search portals and third-party indexes default to discovery-only.
-
-See [SOURCE_REVIEW_2027.md](SOURCE_REVIEW_2027.md) for the seed inventory and review notes.
-
-## Safety and limits
-
-- Follow the website's access rules, rate limits, copyright/licensing rules, and removal notices.
-- The DOJ library itself warns that inadvertently sensitive or non-public personal information may appear in posted records. Report such material to DOJ and do not redistribute it.
-- The loader excludes image, video, audio, compressed archive and unknown binary payloads. It does not attempt to acquire intimate media or suspected illegal sexual material.
-- Reddit is not scraped by this loader. Programmatic Reddit access requires approval and research use must follow the Reddit for Researchers pathway and applicable retention/removal rules.
-- A URL probe does not prove a record's authenticity, completeness, relevance or evidentiary meaning. Preserve provenance and corroborate claims against primary records.
-
-## Testing
+## Tests
 
 ```bash
 python -m py_compile loader.py
 python -m unittest discover -s tests -v
 ```
 
-CI runs these checks on pushes to the maintenance branch and pull requests.
+GitHub Actions runs compile and unit tests. CI does not substitute for the first live crawl from the user's mounted disk.
 
-## Current limitations
+## Scope
 
-The 58 entries are a reviewed starting index, not a complete inventory of every document. Dynamic websites, JavaScript-only catalogues, authenticated case systems and external providers may need dedicated API adapters or manual export. The first complete crawl must run on the user's mounted disk; no full live corpus crawl has been performed from the GitHub editing environment.
+The source registry is a reviewed starting set, not a claim that every document has been enumerated. The loader only accesses publicly available endpoints and does not circumvent logins, paywalls, source restrictions or access controls. Reddit programmatic access remains outside this loader unless separately authorised.
