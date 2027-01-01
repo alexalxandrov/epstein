@@ -58,7 +58,7 @@ Expensive work is proposed with a reason and an estimate. Clear, reversible hous
 - **2. Archive check** — back up SQLite, reconcile the file tree, optionally recalculate all SHA-256 values, report missing/changed files and duplicates, and offer recovery of only the explicitly approved affected documents.
 - **3. Search by files or content** — find by path/name/URL/hash, or search the already indexed text via SQLite FTS5 (with LIKE fallback). Searching never starts a full index job.
 
-Content indexing is resumable: each file result is committed immediately to SQLite, including unsupported/failed extraction outcomes. The loader processes at most 50 files or 2 minutes per normal batch, then can be resumed from the search menu. OCR is opt-in, limited to the first 5 pages of each PDF, and is processed in smaller batches. Existing text-index rows are migrated into the checkpoint table; an incomplete FTS5 table is rebuilt from saved text on startup.
+Content indexing is resumable: each file result is committed immediately to SQLite, including unsupported/failed extraction outcomes. The loader processes at most 50 files or 2 minutes per normal batch, then can be resumed from the search menu. OCR is opt-in, limited to the first 3 pages of each PDF, and is processed one file per batch. Existing text-index rows are migrated into the checkpoint table; an incomplete FTS5 table is rebuilt from saved text on startup.
 - **0. Exit** — commit SQLite and close the process lock safely.
 
 ## Smart inventory
