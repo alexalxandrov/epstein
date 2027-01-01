@@ -249,6 +249,7 @@ class ArchiveInventoryTests(unittest.TestCase):
 
         with patch("loader.extract_text_for_search", return_value=(None, "ocr-disabled")) as extractor:
             loader.index_search_content(self.root, self.db, max_files=10, max_seconds=30)
+            self.assertEqual(loader.content_index_status(self.db)["ocr_pending"], 1)
             loader.index_search_content(self.root, self.db, max_files=10, max_seconds=30)
             self.assertEqual(extractor.call_count, 1)
 
@@ -258,6 +259,7 @@ class ArchiveInventoryTests(unittest.TestCase):
             )
             self.assertEqual(extractor.call_count, 1)
             self.assertEqual(result["indexed_total"], 1)
+            self.assertEqual(loader.content_index_status(self.db)["ocr_pending"], 0)
 
     def test_content_search_does_not_trigger_indexing(self):
         path = self.root / "01_RAW_OFFICIAL" / "not-indexed.txt"
@@ -290,6 +292,10 @@ class ArchiveInventoryTests(unittest.TestCase):
         self.db.close()
 
         self.db = loader.connect_db(self.root)
+        migrated = self.db.execute(
+            "SELECT status FROM file_text_status WHERE file_id=?", (file_row["id"],)
+        ).fetchone()
+        self.assertEqual(migrated["status"], "INDEXED")
         results = loader.search_content(self.db, "persisted searchable")
         self.assertEqual(len(results), 1)
 
