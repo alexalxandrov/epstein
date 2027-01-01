@@ -604,6 +604,15 @@ def connect_db(root: Path):
             (utc_now(),)
         )
 
+    # Adopt legacy text rows as completed checkpoints. This prevents a loader
+    # upgrade from re-extracting every document that was already indexed.
+    conn.execute(
+        """INSERT OR IGNORE INTO file_text_status
+           (file_id,path,sha256,status,extraction_method,attempted_at,character_count,error)
+           SELECT file_id,path,sha256,'INDEXED',extraction_method,extracted_at,
+                  character_count,NULL
+           FROM file_text"""
+    )
     conn.commit()
     return conn
 
@@ -2885,7 +2894,7 @@ def _extract_office_xml(path):
     return "\n".join(fragments) if fragments else None
 
 
-def _ocr_pdf(path, max_pages=50):
+def _ocr_pdf(path, max_pages=5):
     """Opt-in OCR with a hard page cap; OCR is never the default index path."""
     pdftoppm = shutil.which("pdftoppm")
     tesseract = shutil.which("tesseract")
@@ -2895,7 +2904,7 @@ def _ocr_pdf(path, max_pages=50):
 
     try:
         info = subprocess.run(
-            [pdfinfo, str(path)], capture_output=True, timeout=30, check=False
+            [pdfinfo, str(path)], capture_output=True, timeout=15, check=False
         )
         info_text = _decode_text(info.stdout + b"\n" + info.stderr)
         match = re.search(r"^Pages:\s+(\d+)", info_text, re.M)
@@ -2923,14 +2932,14 @@ def _ocr_pdf(path, max_pages=50):
                         "-r", "160", "-png", "-singlefile",
                         str(path), str(prefix),
                     ],
-                    capture_output=True, timeout=90, check=False,
+                    capture_output=True, timeout=20, check=False,
                 )
                 image_path = temp / "page.png"
                 if rendered.returncode != 0 or not image_path.exists():
                     continue
                 result = subprocess.run(
                     [tesseract, str(image_path), "stdout", "-l", language],
-                    capture_output=True, timeout=120, check=False,
+                    capture_output=True, timeout=30, check=False,
                 )
                 if result.returncode == 0:
                     text = _decode_text(result.stdout).strip()
@@ -2969,7 +2978,7 @@ def extract_text_for_search(path: Path, allow_ocr=False):
             if executable:
                 result = subprocess.run(
                     [executable, "-layout", str(path), "-"],
-                    capture_output=True, timeout=180, check=False,
+                    capture_output=True, timeout=60, check=False,
                 )
                 text = _decode_text(result.stdout).strip()
                 if result.returncode == 0 and len(text) >= 20:
@@ -3029,7 +3038,7 @@ def index_search_content(root: Path, db, max_files=50, max_seconds=120, allow_oc
     """Resume a bounded batch. Every file outcome is committed immediately."""
     print("\n[CONTENT INDEX] Resumable local text extraction")
     print("Batch limit: {} files / {} seconds".format(max_files, max_seconds))
-    print("OCR:", "enabled (max 50 pages per PDF)" if allow_ocr else "disabled for speed")
+    print("OCR:", "enabled (max 5 pages per PDF)" if allow_ocr else "disabled for speed")
     started = time.monotonic()
     processed = 0
     indexed = 0
@@ -3054,7 +3063,9 @@ def index_search_content(root: Path, db, max_files=50, max_seconds=120, allow_oc
             (file_row["id"],),
         ).fetchone()
         if previous and previous["sha256"] == file_row["sha256"]:
-            continue
+            retry_for_ocr = allow_ocr and previous["status"] in ("OCR_DISABLED", "NO_TEXT")
+            if not retry_for_ocr:
+                continue
 
         # If a file changed, remove stale searchable text before attempting extraction.
         db.execute("DELETE FROM file_text WHERE file_id=?", (file_row["id"],))
@@ -3249,7 +3260,7 @@ def search_menu(root: Path, db):
             if assistant_prompt(
                 db, "enable_ocr_indexing",
                 {"pending": state["pending"]},
-                "OCR может быть очень медленным. Обработка ограничена 50 страницами на PDF; "
+                "OCR может быть очень медленным. Обработка ограничена первыми 5 страницами PDF; "
                 "результат сохраняется после каждого файла.",
                 "Включить OCR для следующего пакета?",
             ):
