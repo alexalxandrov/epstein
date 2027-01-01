@@ -42,6 +42,9 @@ import mimetypes
 import subprocess
 import urllib.request
 import urllib.error
+import zipfile
+import tempfile
+import xml.etree.ElementTree as ET
 
 from pathlib import Path
 from datetime import datetime, timezone
@@ -2644,6 +2647,339 @@ def retry_failed_urls(root: Path, db):
 
     inventory(root, db)
     verify_inventory(root, db)
+
+
+class _VisibleTextParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.parts = []
+        self.hidden_depth = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag.lower() in ("script", "style", "noscript"):
+            self.hidden_depth += 1
+
+    def handle_endtag(self, tag):
+        if tag.lower() in ("script", "style", "noscript") and self.hidden_depth:
+            self.hidden_depth -= 1
+
+    def handle_data(self, data):
+        if not self.hidden_depth and data.strip():
+            self.parts.append(data.strip())
+
+
+def _decode_text(data):
+    for encoding in ("utf-8-sig", "utf-16", "cp1252", "latin-1"):
+        try:
+            return data.decode(encoding)
+        except UnicodeError:
+            continue
+    return data.decode("utf-8", errors="replace")
+
+
+def _extract_office_xml(path):
+    fragments = []
+    try:
+        with zipfile.ZipFile(path) as archive:
+            names = archive.namelist()
+            wanted = []
+            suffix = path.suffix.lower()
+            if suffix == ".docx":
+                wanted = ["word/document.xml"]
+            elif suffix == ".pptx":
+                wanted = sorted(
+                    name for name in names
+                    if name.startswith("ppt/slides/slide") and name.endswith(".xml")
+                )
+            elif suffix == ".xlsx":
+                wanted = ["xl/sharedStrings.xml"]
+                wanted += sorted(
+                    name for name in names
+                    if name.startswith("xl/worksheets/sheet") and name.endswith(".xml")
+                )
+            elif suffix in (".odt", ".ods"):
+                wanted = ["content.xml"]
+            for name in wanted:
+                if name not in names:
+                    continue
+                raw = archive.read(name)
+                root = ET.fromstring(raw)
+                for element in root.iter():
+                    if element.text and element.text.strip():
+                        fragments.append(element.text.strip())
+    except (OSError, zipfile.BadZipFile, ET.ParseError, KeyError):
+        return None
+    return "\n".join(fragments) if fragments else None
+
+
+def _ocr_pdf(path):
+    pdftoppm = shutil.which("pdftoppm")
+    tesseract = shutil.which("tesseract")
+    pdfinfo = shutil.which("pdfinfo")
+    if not (pdftoppm and tesseract and pdfinfo):
+        return None
+
+    try:
+        info = subprocess.run(
+            [pdfinfo, str(path)], capture_output=True, timeout=30, check=False
+        )
+        info_text = _decode_text(info.stdout + b"\n" + info.stderr)
+        match = re.search(r"^Pages:\s+(\d+)", info_text, re.M)
+        pages = int(match.group(1)) if match else 0
+        if pages <= 0:
+            return None
+
+        languages_result = subprocess.run(
+            [tesseract, "--list-langs"], capture_output=True, timeout=20, check=False
+        )
+        language_text = _decode_text(languages_result.stdout + b"\n" + languages_result.stderr)
+        available = set(re.findall(r"^[a-z]{3}$", language_text, re.M))
+        language = "eng+rus" if {"eng", "rus"}.issubset(available) else ("eng" if "eng" in available else "osd")
+
+        extracted = []
+        with tempfile.TemporaryDirectory(prefix="epstein_ocr_") as temporary:
+            temp = Path(temporary)
+            for page in range(1, pages + 1):
+                prefix = temp / "page"
+                rendered = subprocess.run(
+                    [
+                        pdftoppm, "-f", str(page), "-l", str(page),
+                        "-r", "160", "-png", "-singlefile",
+                        str(path), str(prefix),
+                    ],
+                    capture_output=True, timeout=90, check=False,
+                )
+                image_path = temp / "page.png"
+                if rendered.returncode != 0 or not image_path.exists():
+                    continue
+                result = subprocess.run(
+                    [tesseract, str(image_path), "stdout", "-l", language],
+                    capture_output=True, timeout=120, check=False,
+                )
+                if result.returncode == 0:
+                    text = _decode_text(result.stdout).strip()
+                    if text:
+                        extracted.append(text)
+                image_path.unlink(missing_ok=True)
+        return "\n\n".join(extracted) if extracted else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def extract_text_for_search(path: Path):
+    """Best-effort local extraction; no network calls and no document execution."""
+    suffix = path.suffix.lower()
+    try:
+        if suffix in (".txt", ".csv", ".json", ".xml", ".md", ".rtf", ".html", ".htm"):
+            if path.stat().st_size > 32 * 1024 * 1024:
+                return None, "skipped-large-text"
+            text = _decode_text(path.read_bytes())
+            if suffix in (".html", ".htm"):
+                parser = _VisibleTextParser()
+                parser.feed(text)
+                text = "\n".join(parser.parts)
+            elif suffix == ".rtf":
+                text = re.sub(r"\\'[0-9a-fA-F]{2}", " ", text)
+                text = re.sub(r"\\[a-zA-Z]+-?\d* ?", " ", text)
+                text = text.replace("{", " ").replace("}", " ")
+            return text.strip() or None, "stdlib-text"
+
+        if suffix in (".docx", ".pptx", ".xlsx", ".odt", ".ods"):
+            text = _extract_office_xml(path)
+            return text, "zip-xml"
+
+        if suffix == ".pdf":
+            executable = shutil.which("pdftotext")
+            if executable:
+                result = subprocess.run(
+                    [executable, "-layout", str(path), "-"],
+                    capture_output=True, timeout=180, check=False,
+                )
+                text = _decode_text(result.stdout).strip()
+                if result.returncode == 0 and len(text) >= 20:
+                    return text, "pdftotext"
+            text = _ocr_pdf(path)
+            return text, "tesseract-ocr" if text else (None, "no-pdf-extractor")
+
+        if suffix in (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp"):
+            tesseract = shutil.which("tesseract")
+            if tesseract:
+                result = subprocess.run(
+                    [tesseract, str(path), "stdout", "-l", "eng+rus"],
+                    capture_output=True, timeout=120, check=False,
+                )
+                if result.returncode == 0:
+                    text = _decode_text(result.stdout).strip()
+                    return text or None, "tesseract-ocr"
+        return None, "unsupported-format"
+    except (OSError, subprocess.TimeoutExpired, zipfile.BadZipFile):
+        return None, "extraction-error"
+
+
+def index_search_content(root: Path, db):
+    print("\n[CONTENT INDEX] Extracting searchable text")
+    indexed = 0
+    unchanged = 0
+    unavailable = 0
+    errors = 0
+
+    for path in iter_archive_files(root):
+        relative = str(path.relative_to(root))
+        file_row = db.execute(
+            """SELECT id,sha256,verification_status FROM files
+               WHERE path=?""",
+            (relative,),
+        ).fetchone()
+        if not file_row or file_row["verification_status"] == "MISSING":
+            continue
+
+        previous = db.execute(
+            "SELECT sha256 FROM file_text WHERE file_id=?",
+            (file_row["id"],),
+        ).fetchone()
+        if previous and previous["sha256"] == file_row["sha256"]:
+            unchanged += 1
+            continue
+
+        text, method = extract_text_for_search(path)
+        if not text:
+            unavailable += 1
+            continue
+
+        # Keep a bounded text index; original documents remain untouched.
+        text = text[:5_000_000]
+        now = utc_now()
+        db.execute(
+            """INSERT INTO file_text
+               (file_id,path,sha256,extraction_method,extracted_at,character_count,content)
+               VALUES(?,?,?,?,?,?,?)
+               ON CONFLICT(file_id) DO UPDATE SET
+                 path=excluded.path,sha256=excluded.sha256,
+                 extraction_method=excluded.extraction_method,
+                 extracted_at=excluded.extracted_at,
+                 character_count=excluded.character_count,
+                 content=excluded.content""",
+            (file_row["id"], relative, file_row["sha256"], method, now, len(text), text),
+        )
+        try:
+            db.execute("DELETE FROM file_text_fts WHERE path=?", (relative,))
+            db.execute(
+                "INSERT INTO file_text_fts(path,content) VALUES(?,?)",
+                (relative, text),
+            )
+        except sqlite3.OperationalError:
+            pass
+
+        indexed += 1
+        if indexed % 20 == 0:
+            db.commit()
+            print("Indexed text documents:", indexed)
+
+    db.commit()
+    set_archive_state(db, "last_content_index_at", utc_now())
+    summary = {
+        "indexed": indexed,
+        "already_indexed": unchanged,
+        "no_text_or_unsupported": unavailable,
+        "errors": errors,
+    }
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return summary
+
+
+def search_files(db, query, limit=50):
+    pattern = "%" + query.strip().lower() + "%"
+    return db.execute(
+        """SELECT path,filename,size,sha256,verification_status,url
+           FROM files
+           WHERE lower(path) LIKE ? OR lower(filename) LIKE ?
+              OR lower(COALESCE(url,'')) LIKE ?
+           ORDER BY path LIMIT ?""",
+        (pattern, pattern, pattern, limit),
+    ).fetchall()
+
+
+def search_content(db, query, limit=50):
+    fts = get_archive_state(db, "fts5_available", "0") == "1"
+    if fts:
+        phrase = '"' + query.replace('"', '""') + '"'
+        try:
+            return db.execute(
+                """SELECT f.path,f.size,f.verification_status,
+                          snippet(file_text_fts,1,'[',']',' … ',12) AS excerpt
+                   FROM file_text_fts
+                   JOIN files f ON f.path=file_text_fts.path
+                   WHERE file_text_fts MATCH ?
+                     AND f.verification_status!='MISSING'
+                   LIMIT ?""",
+                (phrase, limit),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            pass
+
+    pattern = "%" + query.lower() + "%"
+    return db.execute(
+        """SELECT f.path,f.size,f.verification_status,
+                  substr(t.content,max(1,instr(lower(t.content),?)-100),300) AS excerpt
+           FROM file_text t JOIN files f ON f.id=t.file_id
+           WHERE lower(t.content) LIKE ?
+             AND f.verification_status!='MISSING'
+           LIMIT ?""",
+        (query.lower(), pattern, limit),
+    ).fetchall()
+
+
+def search_menu(root: Path, db):
+    while True:
+        print("\nSEARCH")
+        print("[1] По имени файла, пути, URL или SHA-256")
+        print("[2] По извлечённому содержимому / OCR")
+        print("[0] Назад")
+        choice = input("Выбор: ").strip()
+        if choice == "0":
+            return
+        query = input("Поисковый запрос: ").strip()
+        if not query:
+            continue
+
+        if choice == "1":
+            results = search_files(db, query)
+            print("\nНайдено:", len(results))
+            for row in results:
+                print(
+                    "{} | {} | {} | {}".format(
+                        row["path"], format_bytes(row["size"]),
+                        row["verification_status"], row["url"] or ""
+                    )
+                )
+        elif choice == "2":
+            indexed = db.execute("SELECT COUNT(*) FROM file_text").fetchone()[0]
+            total = db.execute(
+                "SELECT COUNT(*) FROM files WHERE verification_status!='MISSING'"
+            ).fetchone()[0]
+            if indexed < total:
+                context = {"indexed": indexed, "files": total}
+                if assistant_prompt(
+                    db, "build_content_index", context,
+                    "Полнотекстовый индекс содержит {}/{} файлов. "
+                    "Для поиска нужно извлечь текст из поддерживаемых документов. "
+                    "Для PDF при наличии pdftotext/Tesseract может потребоваться длительная обработка.".format(
+                        indexed, total
+                    ),
+                    "Построить или обновить индекс содержимого сейчас?",
+                ):
+                    index_search_content(root, db)
+            results = search_content(db, query)
+            print("\nНайдено:", len(results))
+            for row in results:
+                print(
+                    "{} | {} | {}".format(
+                        row["path"], format_bytes(row["size"]),
+                        (row["excerpt"] or "").replace("\n", " ")[:300]
+                    )
+                )
+        else:
+            print("Неизвестный пункт.")
 
 
 # ============================================================
