@@ -1763,7 +1763,7 @@ def candidates_for_download(db):
 
 
 def review_download_approvals(db):
-    """Approve safe document candidates source-by-source, never media or archives."""
+    """Approve safe document candidates individually or as a reviewed source batch."""
     rows = db.execute(
         """
         SELECT c.*, s.name AS source_name
@@ -1796,7 +1796,7 @@ def review_download_approvals(db):
             )
         )
 
-    raw = input("\nEnter source ID to review (0 = cancel): ").strip()
+    raw = input("\nEnter source ID to inspect (0 = cancel): ").strip()
     if not raw.isdigit() or int(raw) == 0:
         return
 
@@ -1813,19 +1813,52 @@ def review_download_approvals(db):
     print("Known total: {}; unknown sizes: {}".format(format_bytes(known_size), unknown))
     print("Only PDF/office/text data formats are eligible. Images, audio, video and archives are excluded.")
 
-    if not ask_yes_no("Approve all eligible document files from this source?", False):
+    # Show the individual file list, including URL, so the user can approve narrowly.
+    for item in selected:
+        print(
+            "  ID={:<6} {:<42} {:>12}  {}".format(
+                item["id"],
+                (item["filename"] or filename_from_url(item["url"]))[:42],
+                format_bytes(item["expected_size"]),
+                item["url"],
+            )
+        )
+
+    mode = input("\nApproval mode: [i]ndividual IDs, [a]ll files from this source, [0] cancel: ").strip().lower()
+    if mode in ("0", "q", "quit", ""):
+        return
+
+    if mode == "i":
+        raw_ids = input("Enter candidate IDs separated by commas: ").strip()
+        try:
+            requested = {int(value.strip()) for value in raw_ids.split(",") if value.strip()}
+        except ValueError:
+            print("Invalid candidate ID list.")
+            return
+        approved = [item for item in selected if item["id"] in requested]
+        if not approved or len(approved) != len(requested):
+            print("No matching candidates or some IDs do not belong to this source. Nothing approved.")
+            return
+    elif mode == "a":
+        if not ask_yes_no("Approve ALL listed documents from this source?", False):
+            return
+        approved = selected
+    else:
+        print("Unknown approval mode.")
         return
 
     db.executemany(
         "UPDATE candidates SET download_enabled=1, download_approved=1 WHERE id=?",
-        [(item["id"],) for item in selected],
+        [(item["id"],) for item in approved],
     )
     db.commit()
     event(
         db, "INFO", "DOWNLOAD_APPROVAL",
-        "Approved {} document candidates from source_id={}".format(len(selected), source_id),
+        "Approved {} document candidates from source_id={} (mode={})".format(
+            len(approved), source_id, mode
+        ),
     )
-    print("Approved {} files. They are now in the download queue.".format(len(selected)))
+    print("Approved {} files. They are now in the download queue.".format(len(approved)))
 
 
 # ============================================================
