@@ -391,6 +391,7 @@ CREATE TABLE IF NOT EXISTS candidates (
     excluded_reason TEXT,
     download_enabled INTEGER DEFAULT 1,
     download_approved INTEGER NOT NULL DEFAULT 0,
+    recovery_approved INTEGER NOT NULL DEFAULT 0,
     FOREIGN KEY(source_id) REFERENCES sources(id)
 );
 
@@ -535,6 +536,7 @@ def connect_db(root: Path):
     additions = {
         "candidates": {
             "download_approved": "INTEGER NOT NULL DEFAULT 0",
+            "recovery_approved": "INTEGER NOT NULL DEFAULT 0",
         },
         "files": {
             "mtime_ns": "INTEGER",
@@ -1725,7 +1727,10 @@ def plan_downloads(db, root=ARCHIVE_ROOT):
             local_path = root / existing["path"]
             if local_path.exists() and existing["verification_status"] != "MISSING":
                 if existing["verification_status"] == "CHANGED":
-                    conflicts += 1
+                    if candidate["recovery_approved"]:
+                        repair_rows.append(candidate)
+                    else:
+                        conflicts += 1
                     continue
                 if candidate["expected_size"] is None or existing["size"] == candidate["expected_size"]:
                     already_present += 1
@@ -1734,7 +1739,11 @@ def plan_downloads(db, root=ARCHIVE_ROOT):
                 # file and treat the new download as a separate version candidate.
                 repair_rows.append(candidate)
             else:
-                repair_rows.append(candidate)
+                if candidate["recovery_approved"]:
+                    repair_rows.append(candidate)
+                else:
+                    conflicts += 1
+                    continue
         else:
             new_rows.append(candidate)
 
@@ -1961,7 +1970,7 @@ def inventory(root: Path, db, force_hash=False):
     """Incrementally reconcile disk content with SQLite and hash only changed/new files."""
     print("\\n[INVENTORY] EPSTEIN content scan")
     known_rows = db.execute(
-        "SELECT id,path,size,sha256,mtime_ns,inode,device FROM files"
+        "SELECT id,path,size,sha256,mtime_ns,inode,device,verification_status FROM files"
     ).fetchall()
     known = {row["path"]: row for row in known_rows}
     seen = set()
@@ -2025,6 +2034,10 @@ def inventory(root: Path, db, force_hash=False):
                     except sqlite3.OperationalError:
                         pass
                     counters["changed"] += 1
+                elif previous["verification_status"] == "CHANGED":
+                    # Preserve the conflict state until an explicit recovery/review.
+                    status = "CHANGED"
+                    counters["verified"] += 1
                 else:
                     counters["verified"] += 1
 
@@ -2215,7 +2228,7 @@ def download_one(root: Path, db, row):
             try:
                 current_hash = sha256_file(existing_path)
 
-                if current_hash == existing["sha256"]:
+                if current_hash == existing["sha256"] and not row["recovery_approved"]:
                     log("info", f"Already verified: {existing['path']}")
                     return True
 
@@ -2412,6 +2425,10 @@ def download_one(root: Path, db, row):
             ),
         )
 
+        db.execute(
+            "UPDATE candidates SET recovery_approved=0 WHERE id=?",
+            (row["id"],),
+        )
         db.commit()
 
         log(
@@ -3299,6 +3316,75 @@ def monitor_mode(root: Path, db):
 # INITIALIZATION
 # ============================================================
 
+def review_recovery_candidates(root: Path, db):
+    """Offer a source-based re-download for changed/missing linked archive files."""
+    rows = db.execute(
+        """SELECT f.id AS file_id,f.path,f.sha256,f.size,f.verification_status,
+                  f.url,c.id AS candidate_id,c.filename AS candidate_filename,
+                  c.expected_size,c.status AS source_status,s.name AS source_name
+           FROM files f
+           JOIN candidates c ON c.url=f.url
+           LEFT JOIN sources s ON s.id=c.source_id
+           WHERE f.verification_status IN ('CHANGED','MISSING')
+             AND f.url IS NOT NULL
+             AND c.status>=200 AND c.status<400
+             AND c.manual_review=0
+             AND c.excluded_reason IS NULL
+           ORDER BY f.path"""
+    ).fetchall()
+
+    if not rows:
+        print("No changed or missing archive files with a known downloadable source.")
+        return
+
+    print("\nRECOVERY CANDIDATES")
+    print("-" * 64)
+    for row in rows:
+        print(
+            "{} | {} | {} | {}".format(
+                row["verification_status"], row["path"],
+                row["source_name"] or "Unknown source", row["url"]
+            )
+        )
+
+    context = [
+        {
+            "file_id": row["file_id"],
+            "path": row["path"],
+            "state": row["verification_status"],
+            "sha256": row["sha256"],
+        }
+        for row in rows
+    ]
+    if not assistant_prompt(
+        db,
+        "restore_changed_or_missing_files",
+        context,
+        "Найдены связанные с источниками изменённые или отсутствующие документы. "
+        "Можно повторно получить утверждённые публичные оригиналы. "
+        "Существующие файлы не будут удаляться: если локальная копия ещё есть, "
+        "новая версия будет сохранена отдельным файлом.",
+        "Разрешить восстановление/повторное получение этих документов?",
+    ):
+        return
+
+    candidate_ids = sorted({row["candidate_id"] for row in rows})
+    db.executemany(
+        """UPDATE candidates
+           SET download_enabled=1,download_approved=1,recovery_approved=1
+           WHERE id=?""",
+        [(candidate_id,) for candidate_id in candidate_ids],
+    )
+    db.commit()
+    record_assistant_activity(
+        db,
+        "restore_changed_or_missing_files",
+        "Re-download changed/missing public documents from their recorded source URLs",
+        "approved {} candidate records".format(len(candidate_ids)),
+    )
+    download_all(root, db)
+
+
 def archive_check_workflow(root: Path, db):
     print("\nARCHIVE CHECK")
     print("-" * 64)
@@ -3330,6 +3416,7 @@ def archive_check_workflow(root: Path, db):
         ):
             verify_inventory(root, db)
 
+    review_recovery_candidates(root, db)
     export_manifests(root, db)
     print("\nArchive check finished.")
 
