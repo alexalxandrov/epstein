@@ -1,0 +1,125 @@
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import loader
+
+
+class ArchiveInventoryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / "EPSTEIN"
+        loader.initialize_layout(self.root)
+        self.db = loader.connect_db(self.root)
+
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
+
+    def test_incremental_inventory_add_change_and_missing(self):
+        folder = self.root / "01_RAW_OFFICIAL"
+        file_path = folder / "sample.txt"
+        file_path.write_text("alpha record", encoding="utf-8")
+
+        first = loader.inventory(self.root, self.db)
+        self.assertEqual(first["new"], 1)
+        old = self.db.execute(
+            "SELECT sha256 FROM files WHERE path='01_RAW_OFFICIAL/sample.txt'"
+        ).fetchone()["sha256"]
+
+        file_path.write_text("beta record changed", encoding="utf-8")
+        second = loader.inventory(self.root, self.db)
+        self.assertEqual(second["changed"], 1)
+        new = self.db.execute(
+            "SELECT sha256 FROM files WHERE path='01_RAW_OFFICIAL/sample.txt'"
+        ).fetchone()["sha256"]
+        self.assertNotEqual(old, new)
+
+        versions = self.db.execute("SELECT COUNT(*) FROM file_versions").fetchone()[0]
+        self.assertEqual(versions, 1)
+
+        file_path.unlink()
+        third = loader.inventory(self.root, self.db)
+        self.assertEqual(third["missing"], 1)
+
+    def test_control_directories_are_not_indexed(self):
+        control_file = self.root / "00_ADMIN" / "notes.txt"
+        control_file.write_text("not archive content", encoding="utf-8")
+        content_file = self.root / "01_RAW_OFFICIAL" / "record.txt"
+        content_file.write_text("archive content", encoding="utf-8")
+
+        result = loader.inventory(self.root, self.db)
+        self.assertEqual(result["new"], 1)
+        paths = [row["path"] for row in self.db.execute("SELECT path FROM files")]
+        self.assertEqual(paths, ["01_RAW_OFFICIAL/record.txt"])
+
+    def test_download_plan_excludes_existing_verified_file(self):
+        self.db.execute(
+            """INSERT INTO sources(name,url,source_type,trust_level,auto_download)
+               VALUES(?,?,?,?,1)""",
+            ("Test Source", "https://example.org", "official", "primary"),
+        )
+        source_id = self.db.execute(
+            "SELECT id FROM sources WHERE name='Test Source'"
+        ).fetchone()[0]
+        file_path = self.root / "01_RAW_OFFICIAL" / "known.pdf"
+        file_path.write_bytes(b"already present")
+        digest = loader.sha256_file(file_path)
+        self.db.execute(
+            """INSERT INTO candidates
+               (url,source_id,status,content_type,expected_size,filename,
+                download_enabled,download_approved)
+               VALUES(?,?,?,?,?,?,1,1)""",
+            ("https://example.org/known.pdf", source_id, 200,
+             "application/pdf", file_path.stat().st_size, "known.pdf"),
+        )
+        self.db.execute(
+            """INSERT INTO files
+               (url,path,filename,size,sha256,verification_status)
+               VALUES(?,?,?,?,?,'VERIFIED')""",
+            ("https://example.org/known.pdf",
+             "01_RAW_OFFICIAL/known.pdf", "known.pdf",
+             file_path.stat().st_size, digest),
+        )
+        self.db.commit()
+
+        plan = loader.plan_downloads(self.db)
+        self.assertEqual(plan["already_present"], 1)
+        self.assertEqual(plan["rows"], [])
+        self.assertEqual(plan["known_bytes"], 0)
+
+    def test_full_text_index_and_search(self):
+        path = self.root / "01_RAW_OFFICIAL" / "deposition.txt"
+        path.write_text(
+            "This deposition contains a distinctive evidence phrase.",
+            encoding="utf-8",
+        )
+        loader.inventory(self.root, self.db)
+        loader.index_search_content(self.root, self.db)
+        results = loader.search_content(self.db, "distinctive evidence")
+        self.assertEqual(len(results), 1)
+        self.assertIn("deposition.txt", results[0]["path"])
+
+    def test_declined_assistant_action_is_not_repeated_for_same_context(self):
+        context = {"files": 5, "bytes": 100}
+        with patch("builtins.input", return_value="n") as mocked:
+            first = loader.assistant_prompt(
+                self.db, "test_action", context,
+                "A test recommendation", "Run it?"
+            )
+            second = loader.assistant_prompt(
+                self.db, "test_action", context,
+                "A test recommendation", "Run it?"
+            )
+        self.assertFalse(first)
+        self.assertFalse(second)
+        self.assertEqual(mocked.call_count, 1)
+
+    def test_registry_is_embedded_and_has_sources(self):
+        self.assertGreaterEqual(len(loader.load_external_sources()), 50)
+        self.assertFalse((Path(loader.__file__).with_name("sources_2027.json")).exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
