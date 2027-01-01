@@ -2604,15 +2604,25 @@ def download_one(root: Path, db, row):
 # DOWNLOAD QUEUE
 # ============================================================
 
-def download_all(root: Path, db, approval_confirmed=False):
+def download_all(root: Path, db, approval_confirmed=False, candidate_ids=None):
     plan = plan_downloads(db, root)
     rows = plan["rows"]
 
-    print("\nDOWNLOAD QUEUE")
-    print("-" * 50)
-    print("Items:", len(rows))
-
-    known_size, unknown_count = estimate_download(db, root)
+    if candidate_ids is not None:
+        selected_ids = set(candidate_ids)
+        rows = [row for row in rows if row["id"] in selected_ids]
+        known_size = sum(row["expected_size"] or 0 for row in rows)
+        unknown_count = sum(1 for row in rows if row["expected_size"] is None)
+        print("\nRECOVERY DOWNLOAD QUEUE")
+        print("-" * 50)
+        print("Selected approved candidates:", len(rows))
+        print("Known total size:", format_bytes(known_size))
+        print("Unknown sizes:", unknown_count)
+    else:
+        print("\nDOWNLOAD QUEUE")
+        print("-" * 50)
+        print("Items:", len(rows))
+        known_size, unknown_count = estimate_download(db, root)
 
     if not rows:
         print("Nothing new or missing is approved for download.")
@@ -3481,7 +3491,9 @@ def review_recovery_candidates(root: Path, db):
         "Re-download changed/missing public documents from their recorded source URLs",
         "approved {} candidate records".format(len(candidate_ids)),
     )
-    download_all(root, db, approval_confirmed=True)
+    download_all(
+        root, db, approval_confirmed=True, candidate_ids=candidate_ids
+    )
 
 
 def archive_check_workflow(root: Path, db):
