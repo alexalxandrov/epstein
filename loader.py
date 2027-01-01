@@ -1705,7 +1705,7 @@ def check_smart():
 # DOWNLOAD ESTIMATION
 # ============================================================
 
-def plan_downloads(db):
+def plan_downloads(db, root=ARCHIVE_ROOT):
     """Subtract already-present documents from the approved download plan."""
     new_rows = []
     repair_rows = []
@@ -1722,7 +1722,7 @@ def plan_downloads(db):
         ).fetchone()
 
         if existing:
-            local_path = ARCHIVE_ROOT / existing["path"]
+            local_path = root / existing["path"]
             if local_path.exists() and existing["verification_status"] != "MISSING":
                 if existing["verification_status"] == "CHANGED":
                     conflicts += 1
@@ -1754,8 +1754,8 @@ def plan_downloads(db):
     }
 
 
-def estimate_download(db):
-    plan = plan_downloads(db)
+def estimate_download(db, root=ARCHIVE_ROOT):
+    plan = plan_downloads(db, root)
     print("\nDOWNLOAD PLAN")
     print("-" * 56)
     print("New documents:          ", plan["new"])
@@ -2502,14 +2502,14 @@ def download_one(root: Path, db, row):
 # ============================================================
 
 def download_all(root: Path, db):
-    plan = plan_downloads(db)
+    plan = plan_downloads(db, root)
     rows = plan["rows"]
 
     print("\nDOWNLOAD QUEUE")
     print("-" * 50)
     print("Items:", len(rows))
 
-    known_size, unknown_count = estimate_download(db)
+    known_size, unknown_count = estimate_download(db, root)
 
     if not rows:
         print("Nothing new or missing is approved for download.")
@@ -3235,7 +3235,7 @@ def run_discovery(root: Path, db):
     review_download_approvals(db)
 
     print("\n[PHASE 5] SIZE ESTIMATION")
-    estimate_download(db)
+    estimate_download(db, root)
     show_status(root, db)
 
     approved_rows = candidates_for_download(db)
