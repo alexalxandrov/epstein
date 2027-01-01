@@ -299,6 +299,23 @@ class ArchiveInventoryTests(unittest.TestCase):
         results = loader.search_content(self.db, "persisted searchable")
         self.assertEqual(len(results), 1)
 
+    def test_database_is_backed_up_before_checkpoint_schema_migration(self):
+        self.db.close()
+        db_path = self.root / "06_DATABASE" / loader.DATABASE_NAME
+        import sqlite3
+        raw = sqlite3.connect(db_path)
+        raw.execute("DROP TABLE file_text_status")
+        raw.commit()
+        raw.close()
+
+        self.db = loader.connect_db(self.root)
+        backups = list((self.root / "00_ADMIN" / "db_backups").glob("archive_*.sqlite"))
+        self.assertGreaterEqual(len(backups), 1)
+        table = self.db.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='file_text_status'"
+        ).fetchone()
+        self.assertIsNotNone(table)
+
     def test_declined_assistant_action_is_not_repeated_for_same_context(self):
         context = {"files": 5, "bytes": 100}
         with patch("builtins.input", return_value="n") as mocked:
