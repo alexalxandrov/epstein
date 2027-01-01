@@ -2580,9 +2580,8 @@ def download_all(root: Path, db):
         "Start downloading the available archive?",
         False,
     ):
-        print("\nDownload cancelled. Existing archive will still be verified.")
-        inventory(root, db)
-        verify_inventory(root, db)
+        print("\nDownload cancelled. Existing files remain untouched.")
+        inventory(root, db, force_hash=False)
         return
 
     completed = 0
