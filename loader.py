@@ -1663,203 +1663,193 @@ def sha256_file(path: Path):
     return digest.hexdigest()
 
 
-def inventory(root: Path, db):
-    print("\n[INVENTORY] Scanning selected archive directory")
+def iter_archive_files(root: Path):
+    """Walk archive content only; never index program databases, reports or staging."""
+    for current, directories, filenames in os.walk(str(root), followlinks=False):
+        current_path = Path(current)
+        relative_parts = current_path.relative_to(root).parts
+        if relative_parts and relative_parts[0] in CONTROL_DIRECTORIES:
+            directories[:] = []
+            continue
+        directories[:] = [
+            name for name in directories
+            if name not in CONTROL_DIRECTORIES
+            and not (current_path / name).is_symlink()
+        ]
+        for filename in filenames:
+            path = current_path / filename
+            if filename.endswith(".part") or path.is_symlink():
+                continue
+            if not path.is_file():
+                continue
+            yield path
 
+
+def archive_preview(root: Path):
+    """Fast metadata-only scan for a startup estimate; does not read file contents."""
     count = 0
+    total_bytes = 0
+    newest_mtime = 0
+    unreadable = 0
+    for path in iter_archive_files(root):
+        try:
+            info = path.stat()
+            count += 1
+            total_bytes += info.st_size
+            newest_mtime = max(newest_mtime, info.st_mtime_ns)
+        except OSError:
+            unreadable += 1
+    return {
+        "files": count,
+        "bytes": total_bytes,
+        "newest_mtime_ns": newest_mtime,
+        "unreadable": unreadable,
+    }
 
-    for path in root.rglob("*"):
 
-        if not path.is_file():
-            continue
+def inventory(root: Path, db, force_hash=False):
+    """Incrementally reconcile disk content with SQLite and hash only changed/new files."""
+    print("\\n[INVENTORY] EPSTEIN content scan")
+    known_rows = db.execute(
+        "SELECT id,path,size,sha256,mtime_ns,inode,device FROM files"
+    ).fetchall()
+    known = {row["path"]: row for row in known_rows}
+    seen = set()
+    counters = {
+        "seen": 0, "new": 0, "changed": 0, "verified": 0,
+        "metadata_only": 0, "hashed": 0, "errors": 0, "missing": 0,
+    }
 
-        if path.name.endswith(".part"):
-            continue
-
-        if path.name == DATABASE_NAME:
-            continue
-
+    for path in iter_archive_files(root):
         try:
             relative = str(path.relative_to(root))
             stat = path.stat()
+            seen.add(relative)
+            counters["seen"] += 1
+            previous = known.get(relative)
+
+            same_signature = (
+                previous is not None
+                and previous["size"] == stat.st_size
+                and previous["mtime_ns"] == stat.st_mtime_ns
+                and previous["inode"] == getattr(stat, "st_ino", None)
+                and previous["device"] == getattr(stat, "st_dev", None)
+            )
+            if same_signature and previous["sha256"] and not force_hash:
+                counters["metadata_only"] += 1
+                continue
+
             digest = sha256_file(path)
+            counters["hashed"] += 1
+            now = utc_now()
 
-            row = db.execute(
-                """
-                SELECT id, size, sha256
-                FROM files
-                WHERE path=?
-                """,
-                (relative,),
-            ).fetchone()
-
-            if row:
+            if previous is None:
                 db.execute(
-                    """
-                    UPDATE files
-                    SET size=?,
-                        sha256=?,
-                        verification_status=?,
-                        downloaded_at=COALESCE(downloaded_at, ?)
-                    WHERE id=?
-                    """,
+                    """INSERT INTO files
+                       (path,filename,size,sha256,downloaded_at,verification_status,
+                        mtime_ns,inode,device,first_seen)
+                       VALUES(?,?,?,?,?,?,?,?,?,?)""",
                     (
-                        stat.st_size,
-                        digest,
-                        "INVENTORIED",
-                        utc_now(),
-                        row["id"],
+                        relative, path.name, stat.st_size, digest, now, "DISCOVERED",
+                        stat.st_mtime_ns, getattr(stat, "st_ino", None),
+                        getattr(stat, "st_dev", None), now
                     ),
                 )
+                counters["new"] += 1
             else:
-                db.execute(
-                    """
-                    INSERT INTO files
-                    (
-                        path,
-                        filename,
-                        size,
-                        sha256,
-                        downloaded_at,
-                        verification_status
+                status = "VERIFIED"
+                if previous["sha256"] and previous["sha256"] != digest:
+                    status = "CHANGED"
+                    db.execute(
+                        """INSERT INTO file_versions
+                           (file_id,previous_sha256,previous_size,observed_at,reason)
+                           VALUES(?,?,?,?,?)""",
+                        (
+                            previous["id"], previous["sha256"], previous["size"],
+                            now, "SHA-256 differs from the previous indexed version"
+                        ),
                     )
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    """,
+                    db.execute("DELETE FROM file_text WHERE file_id=?", (previous["id"],))
+                    try:
+                        db.execute("DELETE FROM file_text_fts WHERE path=?", (relative,))
+                    except sqlite3.OperationalError:
+                        pass
+                    counters["changed"] += 1
+                else:
+                    counters["verified"] += 1
+
+                db.execute(
+                    """UPDATE files SET filename=?,size=?,sha256=?,verification_status=?,
+                       mtime_ns=?,inode=?,device=?,downloaded_at=COALESCE(downloaded_at,?)
+                       WHERE id=?""",
                     (
-                        relative,
-                        path.name,
-                        stat.st_size,
-                        digest,
-                        utc_now(),
-                        "INVENTORIED",
+                        path.name, stat.st_size, digest, status,
+                        stat.st_mtime_ns, getattr(stat, "st_ino", None),
+                        getattr(stat, "st_dev", None), now, previous["id"]
                     ),
                 )
 
-            count += 1
-
-            if count % 25 == 0:
+            if counters["seen"] % 100 == 0:
                 db.commit()
-                log("info", f"Inventoried {count} files")
-
+                log("info", "Inventoried {} files; {} hashed".format(
+                    counters["seen"], counters["hashed"]
+                ))
         except Exception as exc:
-            log("error", f"Inventory failed: {path}: {exc}")
+            counters["errors"] += 1
+            log("error", "Inventory failed: {}: {}".format(path, exc))
+
+    # DB rows outside controlled metadata folders that no longer exist are retained as MISSING.
+    for relative, previous in known.items():
+        first_part = Path(relative).parts[0] if Path(relative).parts else ""
+        if first_part in CONTROL_DIRECTORIES:
+            continue
+        if relative not in seen:
+            db.execute(
+                "UPDATE files SET verification_status='MISSING' WHERE id=?",
+                (previous["id"],),
+            )
+            counters["missing"] += 1
+
+    # Rebuild duplicate groups from verified hashes; duplicates are never deleted.
+    db.execute("UPDATE files SET duplicate_group=NULL")
+    duplicate_rows = db.execute(
+        """SELECT sha256,COUNT(*) AS n FROM files
+           WHERE sha256 IS NOT NULL AND verification_status!='MISSING'
+           GROUP BY sha256 HAVING COUNT(*)>1"""
+    ).fetchall()
+    for row in duplicate_rows:
+        group = row["sha256"][:16]
+        db.execute(
+            "UPDATE files SET duplicate_group=? WHERE sha256=?",
+            (group, row["sha256"]),
+        )
 
     db.commit()
+    set_archive_state(db, "last_inventory_at", utc_now())
+    set_archive_state(db, "last_inventory_force_hash", "1" if force_hash else "0")
 
-    print("Files inventoried:", count)
+    print("Seen:          ", counters["seen"])
+    print("New:           ", counters["new"])
+    print("Changed:       ", counters["changed"])
+    print("Already indexed:", counters["metadata_only"])
+    print("Hash computed: ", counters["hashed"])
+    print("Missing:       ", counters["missing"])
+    print("Errors:        ", counters["errors"])
+    return counters
 
 
 def verify_inventory(root: Path, db):
-    print("\n[VERIFY] Existing archive")
-
-    rows = db.execute(
-        "SELECT * FROM files ORDER BY path"
-    ).fetchall()
-
-    missing = 0
-    changed = 0
-    verified = 0
-    duplicates = 0
-
-    hash_groups = {}
-
-    for row in rows:
-
-        path = root / row["path"]
-
-        if not path.exists():
-            missing += 1
-
-            db.execute(
-                """
-                UPDATE files
-                SET verification_status='MISSING'
-                WHERE id=?
-                """,
-                (row["id"],),
-            )
-
-            log("warning", f"MISSING: {row['path']}")
-            continue
-
-        try:
-            actual_size = path.stat().st_size
-            actual_hash = sha256_file(path)
-
-            if (
-                actual_size != row["size"]
-                or actual_hash != row["sha256"]
-            ):
-                changed += 1
-
-                db.execute(
-                    """
-                    UPDATE files
-                    SET verification_status='CHANGED'
-                    WHERE id=?
-                    """,
-                    (row["id"],),
-                )
-
-                log("warning", f"CHANGED: {row['path']}")
-
-            else:
-                verified += 1
-
-                db.execute(
-                    """
-                    UPDATE files
-                    SET verification_status='VERIFIED'
-                    WHERE id=?
-                    """,
-                    (row["id"],),
-                )
-
-            if actual_hash:
-                hash_groups.setdefault(actual_hash, []).append(row["id"])
-
-        except Exception as exc:
-            log("error", f"Verify failed: {path}: {exc}")
-
-    # Duplicate detection does not delete files.
-    for digest, ids in hash_groups.items():
-
-        if len(ids) < 2:
-            continue
-
-        duplicates += len(ids) - 1
-        group_id = digest[:16]
-
-        for file_id in ids:
-            db.execute(
-                """
-                UPDATE files
-                SET duplicate_group=?
-                WHERE id=?
-                """,
-                (group_id, file_id),
-            )
-
-    db.commit()
-
-    print("\nVERIFICATION SUMMARY")
-    print("-" * 50)
-    print("Verified:   ", verified)
-    print("Missing:    ", missing)
-    print("Changed:    ", changed)
-    print("Duplicates: ", duplicates)
-
+    """Deep verification: force SHA-256 calculation for every indexed archive file."""
+    print("\\n[DEEP VERIFY] Recalculating all file hashes")
+    result = inventory(root, db, force_hash=True)
+    set_archive_state(db, "last_full_hash_at", utc_now())
     event(
         db,
         "INFO",
-        "VERIFY",
-        json.dumps({
-            "verified": verified,
-            "missing": missing,
-            "changed": changed,
-            "duplicates": duplicates,
-        }),
+        "DEEP_VERIFY",
+        json.dumps(result, ensure_ascii=False),
     )
+    return result
 
 
 # ============================================================
