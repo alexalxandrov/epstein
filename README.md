@@ -55,7 +55,7 @@ Expensive work is proposed with a reason and an estimate. Clear, reversible hous
 ## Main menu
 
 - **1. Synchronization** — check source availability, crawl public index pages, discover document links, preflight, review approvals, calculate net download size and download approved items.
-- **2. Archive check** — back up SQLite, reconcile the file tree, optionally recalculate all SHA-256 values, report missing/changed files and duplicates.
+- **2. Archive check** — back up SQLite, reconcile the file tree, optionally recalculate all SHA-256 values, report missing/changed files and duplicates, and offer recovery of only the explicitly approved affected documents.
 - **3. Search by files or content** — find by path/name/URL/hash, or search extracted document text via SQLite FTS5 (with LIKE fallback).
 - **0. Exit** — commit SQLite and close the process lock safely.
 
@@ -63,7 +63,7 @@ Expensive work is proposed with a reason and an estimate. Clear, reversible hous
 
 The archive index records relative path, size, SHA-256, modification time, inode/device, first-seen time, source URL and verification state. Unchanged file signatures skip a full content read during routine inventory. Changed/new files are hashed immediately. Full verification forces SHA-256 recomputation for every indexed archive file.
 
-The following states are kept distinct: discovered, verified, changed, missing. Previous hashes are preserved in `file_versions`; changed originals are not overwritten.
+The following states are kept distinct: discovered, verified, changed, missing and superseded. Previous hashes are preserved in `file_versions`; changed originals are not overwritten. A deep re-hash does not erase the `CHANGED` state.
 
 Control directories (`00_ADMIN`, `06_DATABASE`, `07_MANIFESTS`, `08_MONITORING`, `09_LOGS`, `99_STAGING`) are deliberately excluded from content inventory so the database and its own reports do not recursively index themselves.
 
@@ -81,8 +81,12 @@ The program never silently:
 
 - Maximum single file: 8 GiB (`EPSTEIN_MAX_FILE_BYTES`).
 - Minimum free-space reserve: 20 GiB (`EPSTEIN_MIN_FREE_SPACE_BYTES`).
-- Download queue excludes files already present and matching their recorded size/state.
-- Modified local files are treated as conflicts and are not silently replaced.
+- The net download plan subtracts files already present at their recorded paths.
+- A remote file whose advertised size changes is treated as a possible new version, not as local corruption.
+- Missing or changed local files and remote updates require a recovery recommendation and explicit approval.
+- Recovered copies are stored as separate versions; prior copies are retained and marked superseded where appropriate.
+- File names are collision-safe, so a second retrieval cannot silently overwrite an earlier download.
+- Downloads are checked by HTTP content type and file signature before being admitted to the permanent archive; rejected payloads go to quarantine.
 - Only PDF, Office, text, CSV, JSON and XML payloads are eligible. Image/audio/video/compressed archives and unknown binary content are blocked.
 
 ## Source registry
