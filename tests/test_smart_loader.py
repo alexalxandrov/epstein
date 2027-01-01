@@ -221,6 +221,78 @@ class ArchiveInventoryTests(unittest.TestCase):
         self.assertEqual(len(results), 1)
         self.assertIn("deposition.txt", results[0]["path"])
 
+    def test_content_index_checkpoints_each_file_and_resumes(self):
+        folder = self.root / "01_RAW_OFFICIAL"
+        (folder / "a.txt").write_text("first searchable record", encoding="utf-8")
+        (folder / "b.txt").write_text("second searchable record", encoding="utf-8")
+        loader.inventory(self.root, self.db)
+
+        first = loader.index_search_content(self.root, self.db, max_files=1, max_seconds=30)
+        self.assertEqual(first["processed_this_batch"], 1)
+        self.assertEqual(first["pending"], 1)
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM file_text").fetchone()[0], 1)
+
+        # A fresh connection must see the completed checkpoint.
+        self.db.close()
+        self.db = loader.connect_db(self.root)
+        saved = self.db.execute("SELECT COUNT(*) FROM file_text_status WHERE status='INDEXED'").fetchone()[0]
+        self.assertEqual(saved, 1)
+
+        second = loader.index_search_content(self.root, self.db, max_files=1, max_seconds=30)
+        self.assertEqual(second["indexed_total"], 2)
+        self.assertEqual(second["pending"], 0)
+
+    def test_unsupported_file_is_not_retried_until_ocr_is_enabled(self):
+        path = self.root / "01_RAW_OFFICIAL" / "scan.jpg"
+        path.write_bytes(b"fake image payload")
+        loader.inventory(self.root, self.db)
+
+        with patch("loader.extract_text_for_search", return_value=(None, "ocr-disabled")) as extractor:
+            loader.index_search_content(self.root, self.db, max_files=10, max_seconds=30)
+            loader.index_search_content(self.root, self.db, max_files=10, max_seconds=30)
+            self.assertEqual(extractor.call_count, 1)
+
+        with patch("loader.extract_text_for_search", return_value=("recognized words", "tesseract-ocr")) as extractor:
+            result = loader.index_search_content(
+                self.root, self.db, max_files=10, max_seconds=30, allow_ocr=True
+            )
+            self.assertEqual(extractor.call_count, 1)
+            self.assertEqual(result["indexed_total"], 1)
+
+    def test_content_search_does_not_trigger_indexing(self):
+        path = self.root / "01_RAW_OFFICIAL" / "not-indexed.txt"
+        path.write_text("search phrase", encoding="utf-8")
+        loader.inventory(self.root, self.db)
+
+        with patch("builtins.input", side_effect=["2", "search phrase", "0"]):
+            with patch("loader.index_search_content", side_effect=AssertionError("search must not index")):
+                loader.search_menu(self.root, self.db)
+
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM file_text").fetchone()[0], 0)
+
+    def test_fts_is_rebuilt_from_existing_text_rows(self):
+        path = self.root / "01_RAW_OFFICIAL" / "saved.txt"
+        path.write_text("persisted searchable phrase", encoding="utf-8")
+        loader.inventory(self.root, self.db)
+        file_row = self.db.execute(
+            "SELECT id,sha256 FROM files WHERE path='01_RAW_OFFICIAL/saved.txt'"
+        ).fetchone()
+        self.db.execute(
+            """INSERT INTO file_text
+               (file_id,path,sha256,extraction_method,extracted_at,character_count,content)
+               VALUES(?,?,?,?,?,?,?)""",
+            (file_row["id"], "01_RAW_OFFICIAL/saved.txt", file_row["sha256"],
+             "test", loader.utc_now(), 28, "persisted searchable phrase"),
+        )
+        self.db.commit()
+        self.db.execute("DROP TABLE file_text_fts")
+        self.db.commit()
+        self.db.close()
+
+        self.db = loader.connect_db(self.root)
+        results = loader.search_content(self.db, "persisted searchable")
+        self.assertEqual(len(results), 1)
+
     def test_declined_assistant_action_is_not_repeated_for_same_context(self):
         context = {"files": 5, "bytes": 100}
         with patch("builtins.input", return_value="n") as mocked:
