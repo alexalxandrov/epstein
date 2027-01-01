@@ -63,7 +63,7 @@ from email.message import Message
 # ============================================================
 
 APP_NAME = "EPSTEIN ARCHIVE"
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 ARCHIVE_ROOT = SCRIPT_DIR / "EPSTEIN"
