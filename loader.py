@@ -223,17 +223,14 @@ def ask_yes_no(question, default=False):
 
 
 def menu():
-    print()
-    print("  [1] Discovery + preflight + download")
-    print("  [2] Verify existing archive")
-    print("  [3] Show archive status")
-    print("  [4] Retry failed URLs")
-    print("  [5] Run monitoring mode")
-    print("  [6] Check disk / SMART")
-    print("  [7] Export manifests")
-    print("  [8] Review/approve document downloads")
-    print("  [0] Exit")
-    print()
+    print("\n" + "=" * 56)
+    print("EPSTEIN ARCHIVE :: PUBLIC RECORDS")
+    print("=" * 56)
+    print("  [1] Синхронизация")
+    print("  [2] Проверка архива")
+    print("  [3] Поиск по файлам или содержимому")
+    print("  [0] Выход")
+    print("=" * 56)
 
 
 # ============================================================
@@ -2799,13 +2796,22 @@ def extract_text_for_search(path: Path):
                 if result.returncode == 0 and len(text) >= 20:
                     return text, "pdftotext"
             text = _ocr_pdf(path)
-            return text, "tesseract-ocr" if text else (None, "no-pdf-extractor")
+            if text:
+                return text, "tesseract-ocr"
+            return None, "no-pdf-extractor"
 
         if suffix in (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".bmp"):
             tesseract = shutil.which("tesseract")
             if tesseract:
+                languages_result = subprocess.run(
+                    [tesseract, "--list-langs"],
+                    capture_output=True, timeout=20, check=False,
+                )
+                language_text = _decode_text(languages_result.stdout + b"\\n" + languages_result.stderr)
+                available = set(re.findall(r"^[a-z]{3}$", language_text, re.M))
+                language = "eng+rus" if {"eng", "rus"}.issubset(available) else "eng"
                 result = subprocess.run(
-                    [tesseract, str(path), "stdout", "-l", "eng+rus"],
+                    [tesseract, str(path), "stdout", "-l", language],
                     capture_output=True, timeout=120, check=False,
                 )
                 if result.returncode == 0:
@@ -2894,8 +2900,9 @@ def search_files(db, query, limit=50):
            FROM files
            WHERE lower(path) LIKE ? OR lower(filename) LIKE ?
               OR lower(COALESCE(url,'')) LIKE ?
+              OR lower(COALESCE(sha256,'')) LIKE ?
            ORDER BY path LIMIT ?""",
-        (pattern, pattern, pattern, limit),
+        (pattern, pattern, pattern, pattern, limit),
     ).fetchall()
 
 
@@ -3174,7 +3181,6 @@ def export_manifests(root: Path, db):
 
 def run_discovery(root: Path, db):
     register_sources(db)
-
     disk_status(root)
 
     print("\n[PHASE 1] SOURCE CHECK")
@@ -3186,25 +3192,21 @@ def run_discovery(root: Path, db):
     print("\n[PHASE 3] CANDIDATE PREFLIGHT")
     probe_candidates(db)
 
-    print("\n[PHASE 4] SIZE ESTIMATION")
-    estimate_download(db)
+    print("\n[PHASE 4] REVIEW DOCUMENT APPROVALS")
+    review_download_approvals(db)
 
+    print("\n[PHASE 5] SIZE ESTIMATION")
+    estimate_download(db)
     show_status(root, db)
 
-    if ask_yes_no(
-        "\nProceed to download?",
-        False,
-    ):
+    approved_rows = candidates_for_download(db)
+    if approved_rows:
         download_all(root, db)
-
     else:
-        print("\nDownload skipped.")
-        print("Existing archive will be inventoried and verified.")
-
-        inventory(root, db)
-        verify_inventory(root, db)
+        print("\nNo approved, eligible documents are waiting for download.")
 
     export_manifests(root, db)
+    set_archive_state(db, "last_source_discovery_at", utc_now())
 
 
 # ============================================================
@@ -3258,103 +3260,89 @@ def monitor_mode(root: Path, db):
 # INITIALIZATION
 # ============================================================
 
-def first_run_check(root: Path, db):
-    print("\nINITIAL ARCHIVE CHECK")
-    print("-" * 50)
+def archive_check_workflow(root: Path, db):
+    print("\nARCHIVE CHECK")
+    print("-" * 64)
+    disk_status(root)
+    backup = backup_database(root, db)
+    print("Database backup:", backup.relative_to(root))
 
-    file_count = sum(
-        1 for path in root.rglob("*")
-        if path.is_file()
-        and path.name != DATABASE_NAME
-        and not path.name.endswith(".part")
-    )
+    quick = inventory(root, db, force_hash=False)
+    print("\nIncremental reconciliation:")
+    print(json.dumps(quick, ensure_ascii=False, indent=2))
 
-    print("Existing files:", file_count)
+    active_files = db.execute(
+        "SELECT COUNT(*) FROM files WHERE verification_status!='MISSING'"
+    ).fetchone()[0]
+    if active_files:
+        context = {
+            "files": active_files,
+            "last_full_hash_at": get_archive_state(db, "last_full_hash_at"),
+            "changed": quick["changed"],
+            "missing": quick["missing"],
+        }
+        if assistant_prompt(
+            db,
+            "manual_archive_deep_check",
+            context,
+            "Глубокая проверка повторно вычислит SHA-256 для {} файлов. "
+            "Это чтение данных без изменения оригиналов.".format(active_files),
+            "Выполнить полную проверку целостности архива?",
+        ):
+            verify_inventory(root, db)
 
-    if file_count == 0:
-        print("Archive appears empty.")
-        inventory(root, db)
-        return
-
-    print("Existing archive detected.")
-    print("Only the selected archive directory will be scanned.")
-
-    if ask_yes_no(
-        "Inventory and verify existing files now?",
-        True,
-    ):
-        inventory(root, db)
-        verify_inventory(root, db)
+    export_manifests(root, db)
+    print("\nArchive check finished.")
 
 
-# ============================================================
-# MAIN
-# ============================================================
+def synchronization_workflow(root: Path, db):
+    print("\nSYNCHRONIZATION")
+    print("-" * 64)
+    run_discovery(root, db)
+
 
 def main():
     banner()
-
     root = choose_root()
-
     initialize_layout(root)
     setup_logging(root)
 
-    log("info", f"Archive root: {root}")
+    log("info", "Program root: {}".format(SCRIPT_DIR))
+    log("info", "Archive root: {}".format(root))
 
-    db = connect_db(root)
-
+    lock_path = acquire_lock(root)
+    db = None
     try:
-        register_sources(db)
-
-        first_run_check(root, db)
+        db = connect_db(root)
+        startup_assistant(root, db)
 
         while True:
             menu()
-
-            choice = input("Select operation: ").strip()
+            choice = input("Выбор: ").strip()
 
             if choice == "1":
-                run_discovery(root, db)
-
+                synchronization_workflow(root, db)
             elif choice == "2":
-                inventory(root, db)
-                verify_inventory(root, db)
-                export_manifests(root, db)
-
+                archive_check_workflow(root, db)
             elif choice == "3":
-                show_status(root, db)
-
-            elif choice == "4":
-                retry_failed_urls(root, db)
-
-            elif choice == "5":
-                monitor_mode(root, db)
-
-            elif choice == "6":
-                disk_status(root)
-                check_smart()
-
-            elif choice == "7":
-                export_manifests(root, db)
-
-            elif choice == "8":
-                review_download_approvals(db)
-
+                search_menu(root, db)
             elif choice == "0":
-                print("\nExiting.")
+                print("\nЗавершение работы.")
                 break
-
             else:
-                print("Unknown command.")
+                print("Неизвестный пункт.")
 
     except KeyboardInterrupt:
-        print("\nInterrupted by user.")
-
+        print("\nПолучен Ctrl+C. Состояние сохранено; незавершённые .part файлы сохранены.")
     finally:
-        db.commit()
-        db.close()
-
-        print("\nArchive session closed.")
+        if db is not None:
+            try:
+                db.commit()
+                db.close()
+            except Exception:
+                pass
+        release_lock(lock_path)
+        print("\nEPSTEIN ARCHIVE closed.")
 
 
 if __name__ == "__main__":
