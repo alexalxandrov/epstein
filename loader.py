@@ -2894,7 +2894,7 @@ def _extract_office_xml(path):
     return "\n".join(fragments) if fragments else None
 
 
-def _ocr_pdf(path, max_pages=5):
+def _ocr_pdf(path, max_pages=3):
     """Opt-in OCR with a hard page cap; OCR is never the default index path."""
     pdftoppm = shutil.which("pdftoppm")
     tesseract = shutil.which("tesseract")
@@ -2932,14 +2932,14 @@ def _ocr_pdf(path, max_pages=5):
                         "-r", "160", "-png", "-singlefile",
                         str(path), str(prefix),
                     ],
-                    capture_output=True, timeout=20, check=False,
+                    capture_output=True, timeout=15, check=False,
                 )
                 image_path = temp / "page.png"
                 if rendered.returncode != 0 or not image_path.exists():
                     continue
                 result = subprocess.run(
                     [tesseract, str(image_path), "stdout", "-l", language],
-                    capture_output=True, timeout=30, check=False,
+                    capture_output=True, timeout=20, check=False,
                 )
                 if result.returncode == 0:
                     text = _decode_text(result.stdout).strip()
@@ -2984,7 +2984,7 @@ def extract_text_for_search(path: Path, allow_ocr=False):
                 if result.returncode == 0 and len(text) >= 20:
                     return text, "pdftotext"
             if allow_ocr:
-                text = _ocr_pdf(path, max_pages=5)
+                text = _ocr_pdf(path, max_pages=3)
                 if text:
                     return text, "tesseract-ocr"
                 return None, "ocr-no-text"
@@ -3031,14 +3031,23 @@ def content_index_status(db):
              AND s.sha256=f.sha256 AND f.verification_status!='MISSING'"""
     ).fetchone()[0]
     pending = max(0, total - indexed - skipped)
-    return {"total": total, "indexed": indexed, "skipped": skipped, "pending": pending}
+    ocr_pending = db.execute(
+        """SELECT COUNT(*) FROM file_text_status s
+           JOIN files f ON f.id=s.file_id
+           WHERE s.status IN ('OCR_DISABLED','NO_TEXT')
+             AND s.sha256=f.sha256 AND f.verification_status!='MISSING'"""
+    ).fetchone()[0]
+    return {
+        "total": total, "indexed": indexed, "skipped": skipped,
+        "pending": pending, "ocr_pending": ocr_pending
+    }
 
 
 def index_search_content(root: Path, db, max_files=50, max_seconds=120, allow_ocr=False):
     """Resume a bounded batch. Every file outcome is committed immediately."""
     print("\n[CONTENT INDEX] Resumable local text extraction")
     print("Batch limit: {} files / {} seconds".format(max_files, max_seconds))
-    print("OCR:", "enabled (max 5 pages per PDF)" if allow_ocr else "disabled for speed")
+    print("OCR:", "enabled (max 3 pages per PDF)" if allow_ocr else "disabled for speed")
     started = time.monotonic()
     processed = 0
     indexed = 0
@@ -3254,17 +3263,17 @@ def search_menu(root: Path, db):
                 continue
             index_search_content(root, db, max_files=50, max_seconds=120, allow_ocr=False)
         elif choice == "4":
-            if state["pending"] == 0:
-                print("Нет новых файлов для OCR-индексации.")
+            if state["ocr_pending"] == 0:
+                print("Нет файлов, ожидающих OCR. Сначала выполните обычную индексацию.")
                 continue
             if assistant_prompt(
                 db, "enable_ocr_indexing",
-                {"pending": state["pending"]},
-                "OCR может быть очень медленным. Обработка ограничена первыми 5 страницами PDF; "
+                {"ocr_pending": state["ocr_pending"]},
+                "OCR может быть очень медленным. Обработка ограничена первыми 3 страницами PDF; "
                 "результат сохраняется после каждого файла.",
                 "Включить OCR для следующего пакета?",
             ):
-                index_search_content(root, db, max_files=10, max_seconds=120, allow_ocr=True)
+                index_search_content(root, db, max_files=1, max_seconds=120, allow_ocr=True)
         else:
             print("Неизвестный пункт.")
 
