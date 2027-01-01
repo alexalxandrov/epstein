@@ -2175,7 +2175,7 @@ def validate_document_payload(path: Path):
         return False, "empty-payload"
 
     if suffix == ".pdf":
-        return (head.startswith(b"%PDF-"), "pdf-signature")
+        return (b"%PDF-" in head[:1024], "pdf-signature")
     if suffix in (".docx", ".xlsx", ".pptx", ".odt", ".ods"):
         return (zipfile.is_zipfile(path), "office-zip-signature")
     if suffix in (".doc", ".xls", ".ppt"):
