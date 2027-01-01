@@ -2050,9 +2050,9 @@ def inventory(root: Path, db, force_hash=False):
                     except sqlite3.OperationalError:
                         pass
                     counters["changed"] += 1
-                elif previous["verification_status"] == "CHANGED":
-                    # Preserve the conflict state until an explicit recovery/review.
-                    status = "CHANGED"
+                elif previous["verification_status"] in ("CHANGED", "SUPERSEDED"):
+                    # Preserve conflict/superseded states during routine or deep re-hash.
+                    status = previous["verification_status"]
                     counters["verified"] += 1
                 else:
                     counters["verified"] += 1
@@ -3433,7 +3433,7 @@ def review_recovery_candidates(root: Path, db):
     ).fetchall()
 
     if not rows:
-        print("No changed or missing archive files with a known downloadable source.")
+        print("No changed, missing or remotely updated archive files with a known downloadable source.")
         return
 
     print("\nRECOVERY CANDIDATES")
@@ -3459,7 +3459,7 @@ def review_recovery_candidates(root: Path, db):
         db,
         "restore_changed_or_missing_files",
         context,
-        "Найдены связанные с источниками изменённые или отсутствующие документы. "
+        "Найдены изменённые, отсутствующие или опубликованные в новой редакции документы. "
         "Можно повторно получить утверждённые публичные оригиналы. "
         "Существующие файлы не будут удаляться: если локальная копия ещё есть, "
         "новая версия будет сохранена отдельным файлом.",
